@@ -63,6 +63,13 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 group_id TEXT, title TEXT, created_by TEXT,
                 created_at TEXT, deadline TEXT, announced INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS groups (
+                group_id TEXT PRIMARY KEY, ks_enabled INTEGER DEFAULT 0,
+                ks_time TEXT DEFAULT '07:30', ks_date TEXT, ks_user TEXT);
+            CREATE TABLE IF NOT EXISTS managers (
+                group_id TEXT, user_id TEXT, PRIMARY KEY (group_id, user_id));
+            CREATE TABLE IF NOT EXISTS ks_history (
+                group_id TEXT, user_id TEXT, date TEXT);
             CREATE TABLE IF NOT EXISTS checkins (
                 session_id INTEGER, user_id TEXT, at TEXT, note TEXT,
                 PRIMARY KEY (session_id, user_id));
@@ -132,6 +139,12 @@ def remember_member(group_id, user_id, refresh_name=False):
     return name
 
 
+def member_name(group_id, user_id):
+    with _db_lock, db() as c:
+        r = c.execute("SELECT name FROM members WHERE group_id=? AND user_id=?", (group_id, user_id)).fetchone()
+    return r["name"] if r else remember_member(group_id, user_id)
+
+
 def active_members(group_id):
     with _db_lock, db() as c:
         return c.execute("SELECT * FROM members WHERE group_id=? AND active=1 ORDER BY name",
@@ -177,6 +190,85 @@ def ai_is_checkin(text, title):
     except Exception as e:  # AI lỗi thì bỏ qua, không làm hỏng bot
         print("AI error:", e)
         return False
+
+
+# --- Tự hiểu tin nhắn giao việc: "Leader push trc 9h", "nộp báo cáo trước 17h30", "hạn 8:00 sáng mai"
+DEADLINE_RE = re.compile(
+    r"\b(?:truoc|trc|tr|han|deadline|before|cham nhat)\s*(?:luc\s*)?"
+    r"(\d{1,2})\s*(?:h|g|gio|:)\s*(\d{2})?",
+)
+
+
+def auto_deadline(text):
+    """Trả về (title, deadline) nếu tin nhắn là giao việc có hạn chót, ngược lại (None, None)."""
+    t = strip_accents(text)
+    m = DEADLINE_RE.search(t)
+    if not m:
+        return ai_deadline(text)
+    h, mi = int(m.group(1)), int(m.group(2) or 0)
+    if ("chieu" in t or "toi" in t) and h < 12:
+        h += 12
+    if not (0 <= h <= 23 and 0 <= mi <= 59):
+        return None, None
+    n = now()
+    dl = n.replace(hour=h, minute=mi, second=0, microsecond=0)
+    if "mai" in t.split() or "ngay mai" in t:
+        dl += timedelta(days=1)
+    elif dl <= n:
+        dl += timedelta(days=1)
+    return clean_title(text), dl
+
+
+def clean_title(text):
+    title = re.sub(r"@\S+", "", text)          # bỏ phần tag tên
+    title = re.sub(r"\s+", " ", title).strip()
+    return (title[:60] + "…") if len(title) > 60 else (title or "Điểm danh")
+
+
+def ai_deadline(text):
+    """Dùng AI cho câu khó (chỉ khi có API key và câu có dạng giờ)."""
+    if not ANTHROPIC_API_KEY or len(text) > 300:
+        return None, None
+    if not re.search(r"\d{1,2}\s*(h|g|giờ|gio|:)", text.lower()):
+        return None, None
+    n = now()
+    prompt = (
+        f"Bây giờ là {n.strftime('%H:%M ngày %d/%m/%Y')}. Tin nhắn trong nhóm làm việc: \"{text}\"\n"
+        "Nếu đây là tin GIAO VIỆC có hạn chót (yêu cầu mọi người làm/nộp/gửi trước một giờ nào đó), "
+        'trả về JSON {"deadline":"YYYY-MM-DD HH:MM","title":"tóm tắt việc, tối đa 8 từ"}. '
+        'Nếu không phải, trả về {"deadline":null}. Chỉ trả JSON.'
+    )
+    try:
+        r = requests.post(
+            "https://api.anthropic.com/v1/messages", timeout=15,
+            headers={"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01",
+                     "content-type": "application/json"},
+            json={"model": AI_MODEL, "max_tokens": 100,
+                  "messages": [{"role": "user", "content": prompt}]})
+        r.raise_for_status()
+        raw = "".join(b.get("text", "") for b in r.json().get("content", []))
+        data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+        if not data.get("deadline"):
+            return None, None
+        dl = datetime.strptime(data["deadline"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+        if dl <= n:
+            return None, None
+        return (data.get("title") or clean_title(text))[:60], dl
+    except Exception as e:
+        print("AI deadline error:", e)
+        return None, None
+
+
+def create_session(group_id, user_id, title, dl):
+    with _db_lock, db() as c:
+        # tránh tạo trùng: cùng hạn chót, còn đang mở
+        dup = c.execute("SELECT id FROM sessions WHERE group_id=? AND deadline=? AND announced=0",
+                        (group_id, iso(dl))).fetchone()
+        if dup:
+            return False
+        c.execute("INSERT INTO sessions (group_id,title,created_by,created_at,deadline) VALUES (?,?,?,?,?)",
+                  (group_id, title, user_id, iso(now()), iso(dl)))
+    return True
 
 
 def parse_deadline(args):
@@ -256,7 +348,8 @@ def session_status(session):
             on_time.append((names[r["user_id"]], t))
         else:
             late.append((names[r["user_id"]], t, int((t - dl).total_seconds() // 60)))
-    missing = sorted(m["name"] for m in members if m["user_id"] not in done_ids)
+    missing = sorted(m["name"] for m in members
+                     if m["user_id"] not in done_ids and m["user_id"] != session["created_by"])
     return on_time, late, missing
 
 
@@ -274,6 +367,9 @@ def status_text(session, final=False):
     lines += [f"  • {n}" for n in missing] or ["  (không ai)"]
     if final and missing:
         lines.append("\nNgười chưa điểm danh vẫn trả lời được, bot sẽ ghi là TRỄ.")
+    ks = today_controller(session["group_id"])
+    if final and ks:
+        lines.append(f"👮 {ks} (kiểm soát hôm nay) nhắc các bạn còn thiếu giúp nhé.")
     return "\n".join(lines)
 
 
@@ -315,29 +411,164 @@ def report_text(group_id, period):
     return "\n".join(lines)
 
 
+# ----------------------------------------------------------------- người kiểm soát mỗi ngày
+import random
+
+
+def ensure_group(group_id):
+    with _db_lock, db() as c:
+        c.execute("INSERT OR IGNORE INTO groups (group_id) VALUES (?)", (group_id,))
+        return c.execute("SELECT * FROM groups WHERE group_id=?", (group_id,)).fetchone()
+
+
+def pick_controller(group_id, exclude=None):
+    """Bốc thăm công bằng: ưu tiên người chưa được chọn trong vòng hiện tại."""
+    ms = [m for m in active_members(group_id) if m["user_id"] != exclude]
+    if not ms:
+        return None
+    with _db_lock, db() as c:
+        counts = {r["user_id"]: r["n"] for r in c.execute(
+            "SELECT user_id, COUNT(*) n FROM ks_history WHERE group_id=? GROUP BY user_id", (group_id,))}
+    least = min(counts.get(m["user_id"], 0) for m in ms)
+    fresh = [m for m in ms if counts.get(m["user_id"], 0) == least]   # ai ít lượt nhất được ưu tiên
+    chosen = random.choice(fresh)
+    today = now().strftime("%Y-%m-%d")
+    with _db_lock, db() as c:
+        c.execute("UPDATE groups SET ks_date=?, ks_user=? WHERE group_id=?", (today, chosen["user_id"], group_id))
+        c.execute("INSERT INTO ks_history VALUES (?,?,?)", (group_id, chosen["user_id"], today))
+    return chosen
+
+
+def managers(group_id):
+    with _db_lock, db() as c:
+        return [r["user_id"] for r in c.execute("SELECT user_id FROM managers WHERE group_id=?", (group_id,))]
+
+
+def is_manager(group_id, user_id):
+    ms = managers(group_id)
+    return not ms or user_id in ms      # chưa đăng ký quản lý nào thì ai cũng dùng được
+
+
+def add_manager(group_id, user_id):
+    with _db_lock, db() as c:
+        c.execute("INSERT OR IGNORE INTO managers VALUES (?,?)", (group_id, user_id))
+
+
+def set_controller(group_id, user_id):
+    today = now().strftime("%Y-%m-%d")
+    ensure_group(group_id)
+    with _db_lock, db() as c:
+        c.execute("UPDATE groups SET ks_date=?, ks_user=? WHERE group_id=?", (today, user_id, group_id))
+        c.execute("INSERT INTO ks_history VALUES (?,?,?)", (group_id, user_id, today))
+        m = c.execute("SELECT name FROM members WHERE group_id=? AND user_id=?", (group_id, user_id)).fetchone()
+    return m["name"] if m else "?"
+
+
+def find_person(group_id, text, mentionees):
+    """Tìm người được nhắc tới: ưu tiên @tag của LINE, sau đó so tên."""
+    ids = [m.get("userId") for m in mentionees if m.get("userId")]
+    if len(ids) == 1:
+        remember_member(group_id, ids[0])
+        return ids[0]
+    members = active_members(group_id)
+    t = strip_accents(text)
+    hits = [m for m in members if strip_accents(m["name"]) in t]          # tên đầy đủ xuất hiện
+    if len(hits) != 1:
+        words = [w for w in re.split(r"[\s@:,.-]+", t) if len(w) >= 3 and w not in
+                 ("kiem", "soat", "hom", "nay", "ngay", "mai", "lam", "giao", "nguoi", "ban", "cho")]
+        hits = [m for m in members if any(w in strip_accents(m["name"]).split() or
+                                          w in re.split(r"[\s_\-0-9]+", strip_accents(m["name"])) for w in words)]
+    return hits[0]["user_id"] if len(hits) == 1 else None
+
+
+def today_controller(group_id):
+    g = ensure_group(group_id)
+    if g["ks_date"] != now().strftime("%Y-%m-%d") or not g["ks_user"]:
+        return None
+    with _db_lock, db() as c:
+        m = c.execute("SELECT name FROM members WHERE group_id=? AND user_id=?",
+                      (group_id, g["ks_user"])).fetchone()
+    return m["name"] if m else None
+
+
+def controller_text(name):
+    return (f"👮 NGƯỜI KIỂM SOÁT HÔM NAY ({now().strftime('%d/%m')}): {name}\n\n"
+            f"Nhiệm vụ: nhắc mọi người nộp đúng hạn và rà soát kết quả điểm danh.")
+
+
 HELP = """🤖 BOT ĐIỂM DANH – HƯỚNG DẪN
 
 Tạo điểm danh:
 /diemdanh Nộp báo cáo 17:00
 /diemdanh Họp tuần 05/12 08:30
 
+Hoặc nhắn bình thường, bot tự hiểu:
+"Leader push trc 9h", "nộp báo cáo trước 17h30"
+
 Mọi người trả lời: có / xong / ok / đã nộp ... (hoặc gửi ảnh)
+/huy – hủy đợt điểm danh vừa tạo nhầm
 
 /ketqua – xem ai đúng giờ, trễ, chưa điểm danh
 /baocao – xếp hạng trễ 7 ngày qua
 /baocao thang – 30 ngày qua
 /baocao tatca – từ trước đến nay
 /thanhvien – danh sách đang theo dõi
+
+Quản lý:
+/quanly – nhận quyền quản lý (người đầu tiên)
+/themql @Tên · /xoaql @Tên · /dsql
+Chỉ quản lý được giao việc, giao người kiểm soát, /huy, /xoatv và đổi cài đặt.
+
+Người kiểm soát:
+Quản lý nhắn "Hôm nay @Nguyên kiểm soát" (hoặc /kiemsoat @Nguyên)
+/kiemsoat – xem người kiểm soát hôm nay
+/bocthamks – bot bốc ngẫu nhiên 1 người
+/batkiemsoat – tự bốc mỗi sáng nếu quản lý chưa giao (/tatkiemsoat để tắt)
+/giokiemsoat 07:30 – đổi giờ tự bốc
 /xoatv <tên> – bỏ một người khỏi danh sách
 
 Lưu ý: bot chỉ biết những ai đã từng nhắn trong nhóm. Mời mọi người nhắn "có" một lần để bot ghi nhận."""
 
 
 # ----------------------------------------------------------------- xử lý sự kiện
-def handle_command(group_id, user_id, text, token):
+def handle_command(group_id, user_id, text, token, mentionees=()):
     cmd, _, args = text.strip().partition(" ")
     cmd = strip_accents(cmd)
     args = args.strip()
+
+    MANAGER_ONLY = {"/diemdanh", "/dd", "/huy", "/xoatv", "/bocthamks", "/batkiemsoat",
+                    "/tatkiemsoat", "/giokiemsoat", "/themql", "/xoaql"}
+    if (cmd in MANAGER_ONLY or (cmd == "/kiemsoat" and args)) and not is_manager(group_id, user_id):
+        return reply(token, "⛔ Chỉ quản lý mới dùng được lệnh này.")
+
+    if cmd == "/quanly":
+        ms = managers(group_id)
+        if ms and user_id not in ms:
+            names = ", ".join(member_name(group_id, u) for u in ms)
+            return reply(token, f"Nhóm đã có quản lý: {names}.\nNhờ quản lý gõ /themql @Tên để thêm bạn.")
+        add_manager(group_id, user_id)
+        return reply(token, f"👑 {member_name(group_id, user_id)} là quản lý của bot trong nhóm này.\n"
+                            "Từ giờ chỉ quản lý mới giao việc, giao người kiểm soát và đổi cài đặt.\n"
+                            "Thêm quản lý: /themql @Tên · Xem: /dsql")
+
+    if cmd in ("/themql", "/xoaql"):
+        uid = find_person(group_id, args, mentionees)
+        if not uid:
+            return reply(token, "Hãy @tag đúng người, ví dụ: /themql @Hiền")
+        if cmd == "/themql":
+            add_manager(group_id, uid)
+            return reply(token, f"👑 Đã thêm quản lý: {member_name(group_id, uid)}")
+        if managers(group_id) == [uid]:
+            return reply(token, "Không thể xóa quản lý cuối cùng.")
+        with _db_lock, db() as c:
+            c.execute("DELETE FROM managers WHERE group_id=? AND user_id=?", (group_id, uid))
+        return reply(token, f"Đã bỏ quyền quản lý của {member_name(group_id, uid)}.")
+
+    if cmd == "/dsql":
+        ms = managers(group_id)
+        if not ms:
+            return reply(token, "Chưa có quản lý (ai cũng dùng được mọi lệnh).\nGõ /quanly để nhận quyền quản lý.")
+        return reply(token, "👑 Quản lý:\n" + "\n".join(f"• {member_name(group_id, u)}" for u in ms))
 
     if cmd in ("/diemdanh", "/dd"):
         title, dl = parse_deadline(args)
@@ -345,13 +576,55 @@ def handle_command(group_id, user_id, text, token):
             return reply(token, "Sai cú pháp. Ví dụ:\n/diemdanh Nộp báo cáo 17:00\n/diemdanh Họp 05/12 08:30")
         if dl <= now():
             return reply(token, "Hạn chót phải ở tương lai.")
-        with _db_lock, db() as c:
-            c.execute("INSERT INTO sessions (group_id,title,created_by,created_at,deadline) VALUES (?,?,?,?,?)",
-                      (group_id, title, user_id, iso(now()), iso(dl)))
+        create_session(group_id, user_id, title, dl)
         n = len(active_members(group_id))
         return reply(token, f"📢 ĐIỂM DANH: {title}\n⏰ Hạn chót: {fmt_time(dl)}\n\n"
                             f"Trả lời \"có\" hoặc \"xong\" để điểm danh.\n"
                             f"Bot đang theo dõi {n} người. Đến hạn bot sẽ báo ai chưa điểm danh.")
+
+    if cmd == "/kiemsoat":
+        if args:
+            uid = find_person(group_id, args, mentionees)
+            if not uid:
+                return reply(token, "Không tìm thấy người này. Hãy @tag đúng người, ví dụ: /kiemsoat @Nguyên")
+            return reply(token, controller_text(set_controller(group_id, uid)))
+        name = today_controller(group_id)
+        if not name:
+            return reply(token, "Hôm nay chưa có người kiểm soát.\n"
+                                "Quản lý nhắn: \"Hôm nay @Tên kiểm soát\" hoặc /kiemsoat @Tên\n"
+                                "(Hoặc /bocthamks để bot bốc ngẫu nhiên)")
+        return reply(token, controller_text(name))
+
+    if cmd == "/bocthamks":
+        m = pick_controller(group_id)
+        return reply(token, controller_text(m["name"]) if m else "Chưa có thành viên nào.")
+
+    if cmd == "/giokiemsoat":
+        mt = re.match(r"^(\d{1,2})[:hg]?(\d{2})?$", args.replace(" ", ""))
+        if not mt or int(mt.group(1)) > 23 or int(mt.group(2) or 0) > 59:
+            return reply(token, "Ví dụ: /giokiemsoat 07:30")
+        t = f"{int(mt.group(1)):02d}:{int(mt.group(2) or 0):02d}"
+        ensure_group(group_id)
+        with _db_lock, db() as c:
+            c.execute("UPDATE groups SET ks_time=?, ks_enabled=1 WHERE group_id=?", (t, group_id))
+        return reply(token, f"⏰ Mỗi ngày {t} bot sẽ bốc thăm người kiểm soát.")
+
+    if cmd in ("/tatkiemsoat", "/batkiemsoat"):
+        on = 1 if cmd == "/batkiemsoat" else 0
+        ensure_group(group_id)
+        with _db_lock, db() as c:
+            c.execute("UPDATE groups SET ks_enabled=? WHERE group_id=?", (on, group_id))
+        return reply(token, "✅ Đã bật: mỗi ngày bot tự bốc ngẫu nhiên nếu quản lý chưa chỉ định." if on
+                     else "⏸ Đã tắt bốc thăm người kiểm soát.")
+
+    if cmd == "/huy":
+        s = latest_session(group_id)
+        if not s or s["announced"]:
+            return reply(token, "Không có đợt điểm danh nào đang mở để hủy.")
+        with _db_lock, db() as c:
+            c.execute("DELETE FROM checkins WHERE session_id=?", (s["id"],))
+            c.execute("DELETE FROM sessions WHERE id=?", (s["id"],))
+        return reply(token, f"🗑 Đã hủy điểm danh: {s['title']}")
 
     if cmd == "/ketqua":
         s = latest_session(group_id)
@@ -380,7 +653,7 @@ def handle_command(group_id, user_id, text, token):
 
 def try_checkin(group_id, user_id, name, text, token, is_image=False):
     s = latest_session(group_id)
-    if not s:
+    if not s or now() > parse_iso(s["deadline"]) + timedelta(hours=24):
         return
     ok = is_image or is_simple_checkin(text) or ai_is_checkin(text, s["title"])
     if not ok:
@@ -404,6 +677,7 @@ def handle_event(ev):
 
     if etype == "join" and group_id:
         return reply(token, "Xin chào! Gõ /huongdan để xem cách dùng.\n"
+                            "👑 Quản lý gõ /quanly để nhận quyền quản lý.\n"
                             "Mọi người hãy nhắn \"có\" một lần để bot ghi nhận thành viên nhé.")
     if etype == "memberJoined" and group_id:
         for m in ev.get("joined", {}).get("members", []):
@@ -424,11 +698,27 @@ def handle_event(ev):
     if not user_id:
         return
     name = remember_member(group_id, user_id)
+    ensure_group(group_id)
     msg = ev.get("message", {})
     if msg.get("type") == "text":
         text = msg.get("text", "").strip()
+        mentionees = msg.get("mention", {}).get("mentionees", [])
         if text.startswith("/"):
-            return handle_command(group_id, user_id, text, token)
+            return handle_command(group_id, user_id, text, token, mentionees)
+        # Quản lý giao người kiểm soát bằng câu bình thường: "Hôm nay @Nguyên kiểm soát"
+        manager = is_manager(group_id, user_id)
+        if manager and "kiem soat" in strip_accents(text) and not DEADLINE_RE.search(strip_accents(text)):
+            uid = find_person(group_id, text, mentionees)
+            if uid:
+                return reply(token, controller_text(set_controller(group_id, uid)))
+        title, dl = auto_deadline(text) if manager else (None, None)
+        if dl:
+            if create_session(group_id, user_id, title, dl):
+                n = len(active_members(group_id))
+                return reply(token, f"📢 Bot đã tự tạo điểm danh:\n{title}\n⏰ Hạn chót: {fmt_time(dl)}\n\n"
+                                    f"Gửi ảnh hoặc nhắn \"xong\" để điểm danh. Đang theo dõi {n} người.\n"
+                                    f"(Nhầm thì gõ /huy để hủy)")
+            return
         return try_checkin(group_id, user_id, name, text, token)
     if msg.get("type") == "image":
         return try_checkin(group_id, user_id, name, "", token, is_image=True)
@@ -463,6 +753,16 @@ def deadline_watcher():
                 with _db_lock, db() as c:
                     c.execute("UPDATE sessions SET announced=1 WHERE id=?", (s["id"],))
                 push(s["group_id"], status_text(s, final=True))
+            n = now()
+            today, hm = n.strftime("%Y-%m-%d"), n.strftime("%H:%M")
+            with _db_lock, db() as c:
+                groups = c.execute(
+                    "SELECT * FROM groups WHERE ks_enabled=1 AND (ks_date IS NULL OR ks_date<>?) AND ks_time<=?",
+                    (today, hm)).fetchall()
+            for g in groups:
+                m = pick_controller(g["group_id"])
+                if m:
+                    push(g["group_id"], controller_text(m["name"]))
         except Exception as e:
             print("Watcher error:", e)
         time.sleep(30)
