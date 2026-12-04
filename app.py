@@ -70,6 +70,8 @@ def init_db():
                 group_id TEXT, user_id TEXT, PRIMARY KEY (group_id, user_id));
             CREATE TABLE IF NOT EXISTS ks_history (
                 group_id TEXT, user_id TEXT, date TEXT);
+            CREATE TABLE IF NOT EXISTS reports (
+                group_id TEXT PRIMARY KEY, data TEXT, at TEXT);
             CREATE TABLE IF NOT EXISTS checkins (
                 session_id INTEGER, user_id TEXT, at TEXT, note TEXT,
                 PRIMARY KEY (session_id, user_id));
@@ -119,7 +121,14 @@ def reply(token, text):
 
 
 def mention_msg(template, user_ids):
-    """Tin nhắn có tag thật (LINE textV2). template chứa {TAGS}."""
+    """Tin nhắn có tag thật (LINE textV2). template chứa {TAGS} (tag tất cả) hoặc {L0},{L1}... (từng người)."""
+    if "{L0}" in template:
+        safe = re.sub(r"\{L(\d+)\}", lambda m: "\x00" + m.group(1) + "\x01", template)
+        safe = safe.replace("{", "(").replace("}", ")")
+        text = re.sub("\x00(\\d+)\x01", lambda m: "{u" + m.group(1) + "}", safe)
+        return {"type": "textV2", "text": text[:4900],
+                "substitution": {f"u{i}": {"type": "mention", "mentionee": {"type": "user", "userId": u}}
+                                 for i, u in enumerate(user_ids)}}
     keys = [f"u{i}" for i in range(len(user_ids))]
     safe = template.replace("{TAGS}", "\x00").replace("{", "(").replace("}", ")")   # textV2 dành {} cho tag
     text = safe.replace("\x00", " ".join("{" + k + "}" for k in keys))
@@ -578,6 +587,175 @@ def controller_text(name):
             f"Nhiệm vụ: nhắc mọi người nộp đúng hạn và rà soát kết quả điểm danh.")
 
 
+# ----------------------------------------------------------------- đọc file thi đua (Excel)
+import io
+
+
+def parse_thidua(xlsx_bytes):
+    """Đọc sheet '20 nhóm - 11 nhân viên': NV xếp loại YẾU theo từng nhóm hàng."""
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True, read_only=True)
+    sheet = next((n for n in wb.sheetnames if "nhom" in strip_accents(n) and "nhan vien" in strip_accents(n)), None)
+    if not sheet:
+        return None
+    ws = wb[sheet]
+    rows = list(ws.iter_rows(values_only=True))
+    date = None
+    if len(rows) > 1 and isinstance(rows[1][1], (int, float)):
+        date = (datetime(1899, 12, 30) + timedelta(days=rows[1][1])).strftime("%d/%m/%Y")
+    elif len(rows) > 1 and isinstance(rows[1][1], datetime):
+        date = rows[1][1].strftime("%d/%m/%Y")
+    groups, cur = [], None
+    for r in rows:
+        a = r[0]
+        if isinstance(a, str) and strip_accents(a).startswith("nhom") and "ledger" in strip_accents(a):
+            parts = [x.strip() for x in a.split("|")]
+            ledger = parts[1].split(":", 1)[1].strip() if ":" in parts[1] else parts[1]
+            cur = {"no": parts[0].replace("NHÓM", "").strip(), "ledger": ledger.title(),
+                   "name": parts[2] if len(parts) > 2 else "", "weak": [], "staff": 0,
+                   "no_target": "chua co target" in strip_accents(a)}
+            groups.append(cur)
+            continue
+        if cur is None or not isinstance(a, (int, float)) or not isinstance(r[1], str):
+            continue
+        cur["staff"] += 1
+        rank = str(r[6] or "").strip().upper()
+        if rank == "YẾU" and not cur["no_target"]:
+            cur["weak"].append([r[1].strip(), float(r[5] or 0), float(r[7] or 0)])
+    # sheet Doanh thu: mã NV ("Hiền - 193946"), xếp loại doanh thu, % dự kiến
+    ids, dt, cols = {}, {}, {}
+    if "Doanh thu" in wb.sheetnames:
+        for r in wb["Doanh thu"].iter_rows(values_only=True):
+            if str(r[0] or "").strip().lower() == "nhân viên":
+                cols = {strip_accents(str(v or "")).replace("\n", " "): i for i, v in enumerate(r)}
+                continue
+            m = re.match(r"^\s*(.+?)\s*-\s*(\d{5,7})\s*$", str(r[0] or ""))
+            if m:
+                ids[m.group(1)] = m.group(2)
+                ci_dk = next((i for k, i in cols.items() if k.startswith("dk ht")), None)
+                ci_xl = next((i for k, i in cols.items() if k.startswith("xep loai")), None)
+                dt[m.group(1)] = {"dk": float(r[ci_dk] or 0) if ci_dk is not None else 0,
+                                  "xl": str(r[ci_xl] or "").strip() if ci_xl is not None else ""}
+    return {"date": date, "groups": [g for g in groups if not g["no_target"]], "ids": ids,
+            "dt": dt, "total_groups": len(groups)}
+
+
+def staff_uid(group_id, short, ids):
+    """Tìm LINE userId của nhân viên theo mã NV (ưu tiên) hoặc tên."""
+    members = active_members(group_id)
+    code = ids.get(short)
+    if code:
+        hit = [m for m in members if code in m["name"]]
+        if len(hit) == 1:
+            return hit[0]["user_id"]
+    key = strip_accents(short)
+    hit = [m for m in members if key in re.split(r"[\s_\-0-9]+", strip_accents(m["name"]))
+           and m["user_id"] not in managers(group_id)]
+    return hit[0]["user_id"] if len(hit) == 1 else None
+
+
+def pct(x):
+    return f"{x * 100:.0f}%"
+
+
+def basic_messages(group_id, data):
+    """Bản cơ bản: mỗi NV 1 dòng – doanh thu yếu? + số nhóm hàng yếu / 20."""
+    total = data.get("total_groups") or len(data["groups"])
+    staff = list(data.get("dt") or {})
+    for g in data["groups"]:
+        for w in g["weak"]:
+            if w[0] not in staff:
+                staff.append(w[0])
+    rows = []
+    for name in staff:
+        n_weak = sum(1 for g in data["groups"] for w in g["weak"] if w[0] == name)
+        d = (data.get("dt") or {}).get(name, {})
+        dt_weak = "yeu" in strip_accents(d.get("xl", ""))
+        rows.append((name, n_weak, dt_weak, d))
+    rows.sort(key=lambda x: (-x[2], -x[1]))          # DT yếu trước, rồi nhiều nhóm yếu trước
+    lines = ["📊 THI ĐUA CƠ BẢN" + (f" (chốt {data['date']})" if data.get("date") else ""), ""]
+    tags = []
+    for i, (name, n_weak, dt_weak, d) in enumerate(rows, 1):
+        dt_txt = (f"DT YẾU ({pct(d['dk'])})" if dt_weak else f"DT {d.get('xl', '').replace('CS ', '').title() or 'đạt'} ({pct(d.get('dk', 0))})") if d else "DT –"
+        uid = staff_uid(group_id, name, data["ids"])
+        who = "{L%d}" % len(tags) if uid else name
+        if uid:
+            tags.append(uid)
+        lines.append(f"{'🔴' if dt_weak else '🟢'} {who}: {dt_txt} · yếu {n_weak}/{total} nhóm hàng")
+    n_dt = sum(1 for r in rows if r[2])
+    lines += ["", f"Doanh thu yếu: {n_dt}/{len(rows)} bạn.",
+              "Xem chi tiết: /yeu nhom · Từng bạn: /yeu Tên"]
+    text = "\n".join(lines)
+    return [mention_msg(text, tags) if tags else {"type": "text", "text": text}]
+
+
+def weak_messages(group_id, data, who=None):
+    """Tạo tin nhắn báo NV yếu. who=None: theo nhóm hàng (tag ledger); who=tên: các nhóm hàng của 1 NV."""
+    head = f"📊 THI ĐUA – NV YẾU THEO NHÓM HÀNG" + (f" (chốt {data['date']})" if data.get("date") else "")
+    if who:
+        key = strip_accents(who)
+        name = next((w[0] for g in data["groups"] for w in g["weak"] if strip_accents(w[0]) == key), None)
+        if not name:
+            return [{"type": "text", "text": f"Không thấy {who} yếu ở nhóm hàng nào 👍 (hoặc sai tên)."}]
+        lines = [f"📊 {name.upper()} – CÁC NHÓM HÀNG YẾU" + (f" (chốt {data['date']})" if data.get('date') else "")]
+        for g in data["groups"]:
+            for w in g["weak"]:
+                if w[0] == name:
+                    lines.append(f"• {g['name']}: HT {pct(w[1])} · dự kiến {pct(w[2])} (ledger {g['ledger']})")
+        lines.append(f"\nTổng: {len(lines) - 1}/{len(data['groups'])} nhóm hàng yếu.")
+        uid = staff_uid(group_id, name, data["ids"])
+        if uid:
+            return [mention_msg("{TAGS}\n" + "\n".join(lines), [uid])]
+        return [{"type": "text", "text": "\n".join(lines)}]
+    blocks, tags = [], []
+    for g in data["groups"]:
+        if not g["weak"]:
+            blocks.append((f"✅ {g['no']}. {g['name']}: không ai yếu", None))
+            continue
+        names = ", ".join(f"{w[0]} {pct(w[2])}" for w in sorted(g["weak"], key=lambda w: w[2]))
+        uid = staff_uid(group_id, g["ledger"], data["ids"])
+        blocks.append((f"🔻 {g['no']}. {g['name']} – ledger {{TAGS}}\n   Yếu {len(g['weak'])}/{g['staff']}: {names}",
+                       uid or g["ledger"]))
+    # ghép thành các tin <= ~4500 ký tự, tối đa 4 tin
+    msgs, buf, buf_tags = [], [head, "(% = dự kiến hoàn thành cuối tháng)"], []
+    def flush():
+        if buf:
+            if buf_tags:
+                msgs.append(mention_msg("\n".join(buf), buf_tags))
+            else:
+                msgs.append({"type": "text", "text": "\n".join(buf)[:4900]})
+    for text, who_ in blocks:
+        if who_ and not who_.startswith("U"):        # không tìm thấy userId -> ghi tên thường
+            text, who_ = text.replace("{TAGS}", who_), None
+        if sum(len(b) for b in buf) + len(text) > 4300:
+            flush(); buf, buf_tags = [], []
+        if who_:
+            # mention_msg chỉ thay 1 {TAGS} mỗi tin -> dùng khóa riêng cho từng dòng
+            text = text.replace("{TAGS}", "{L%d}" % len(buf_tags))
+            buf_tags.append(who_)
+        buf.append(text)
+    flush()
+    return msgs[:4]
+
+
+def save_report(group_id, data):
+    with _db_lock, db() as c:
+        c.execute("INSERT OR REPLACE INTO reports VALUES (?,?,?)", (group_id, json.dumps(data), iso(now())))
+
+
+def load_report(group_id):
+    with _db_lock, db() as c:
+        r = c.execute("SELECT data FROM reports WHERE group_id=?", (group_id,)).fetchone()
+    return json.loads(r["data"]) if r else None
+
+
+def download_content(message_id):
+    r = requests.get(f"https://api-data.line.me/v2/bot/message/{message_id}/content",
+                     headers={"Authorization": f"Bearer {LINE_CHANNEL_ACCESS_TOKEN}"}, timeout=30)
+    r.raise_for_status()
+    return r.content
+
+
 HELP = """🤖 BOT ĐIỂM DANH – HƯỚNG DẪN
 
 Tạo điểm danh:
@@ -589,6 +767,10 @@ Hoặc nhắn bình thường, bot tự hiểu:
 
 Mọi người trả lời: có / xong / ok / đã nộp ... (hoặc gửi ảnh)
 /huy – hủy đợt điểm danh vừa tạo nhầm
+
+Thi đua nhóm hàng:
+Quản lý gửi file Excel thi đua vào nhóm → bot báo: doanh thu yếu + số nhóm hàng yếu /20 của từng bạn
+/yeu – xem lại · /yeu nhom – chi tiết theo nhóm hàng (tag ledger) · /yeu Nguyên – các nhóm hàng Nguyên yếu
 
 /ketqua – xem ai đúng giờ, trễ, chưa điểm danh
 /baocao – xếp hạng trễ 7 ngày qua
@@ -713,6 +895,17 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
             c.execute("UPDATE groups SET ks_enabled=? WHERE group_id=?", (on, group_id))
         return reply(token, "✅ Đã bật: mỗi ngày bot tự bốc ngẫu nhiên nếu quản lý chưa chỉ định." if on
                      else "⏸ Đã tắt bốc thăm người kiểm soát.")
+
+    if cmd == "/yeu":
+        data = load_report(group_id)
+        if not data:
+            return reply(token, "Chưa có file thi đua. Quản lý gửi file Excel (THI_DUA...xlsx) vào nhóm là bot tự đọc.")
+        a = strip_accents(args)
+        if not args:
+            return _send_reply_with_notices(token, basic_messages(group_id, data))
+        if a in ("nhom", "nhom hang", "chi tiet", "chitiet"):
+            return _send_reply_with_notices(token, weak_messages(group_id, data))
+        return _send_reply_with_notices(token, weak_messages(group_id, data, who=args))
 
     if cmd == "/huy":
         s = latest_session(group_id)
@@ -860,6 +1053,18 @@ def _handle_event(ev):
         return try_checkin(group_id, user_id, name, text, token)
     if msg.get("type") == "image":
         return try_checkin(group_id, user_id, name, "", token, is_image=True)
+    if msg.get("type") == "file" and msg.get("fileName", "").lower().endswith((".xlsx", ".xlsm")):
+        if not is_manager(group_id, user_id):
+            return
+        try:
+            data = parse_thidua(download_content(msg["id"]))
+        except Exception as e:
+            print("xlsx error:", e)
+            return reply(token, "Không đọc được file này. Hãy gửi đúng file thi đua dạng .xlsx nhé.")
+        if not data or not data["groups"]:
+            return reply(token, "File không có sheet '20 nhóm - 11 nhân viên' nên bot không đọc được.")
+        save_report(group_id, data)
+        return _send_reply_with_notices(token, basic_messages(group_id, data))
 
 
 @app.post("/callback")
