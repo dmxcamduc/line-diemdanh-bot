@@ -75,6 +75,11 @@ def init_db():
                 PRIMARY KEY (session_id, user_id));
             """
         )
+        for col in ("assignees TEXT", "last_remind TEXT"):
+            try:
+                c.execute(f"ALTER TABLE sessions ADD COLUMN {col}")
+            except sqlite3.OperationalError:
+                pass   # đã có cột
 
 
 def now():
@@ -95,9 +100,32 @@ def line_headers():
             "Content-Type": "application/json"}
 
 
+_ctx = threading.local()
+PUSH_MODE = os.environ.get("PUSH_MODE", "0") == "1"   # 1 = tự gửi đúng giờ (tốn hạn mức tin LINE)
+
+
+def _send_reply(token, messages):
+    if messages:
+        requests.post(f"{LINE_API}/message/reply", headers=line_headers(), timeout=10,
+                      json={"replyToken": token, "messages": messages[:5]})
+
+
 def reply(token, text):
-    requests.post(f"{LINE_API}/message/reply", headers=line_headers(), timeout=10,
-                  json={"replyToken": token, "messages": [{"type": "text", "text": text[:4900]}]})
+    msgs = [{"type": "text", "text": text[:4900]}]
+    if getattr(_ctx, "token", None) == token and not getattr(_ctx, "used", True):
+        _ctx.used = True
+        msgs += due_notices(_ctx.group_id)      # gửi kèm nhắc nhở đến hạn (miễn phí)
+    _send_reply(token, msgs)
+
+
+def mention_msg(template, user_ids):
+    """Tin nhắn có tag thật (LINE textV2). template chứa {TAGS}."""
+    keys = [f"u{i}" for i in range(len(user_ids))]
+    safe = template.replace("{TAGS}", "\x00").replace("{", "(").replace("}", ")")   # textV2 dành {} cho tag
+    text = safe.replace("\x00", " ".join("{" + k + "}" for k in keys))
+    return {"type": "textV2", "text": text[:4900],
+            "substitution": {k: {"type": "mention", "mentionee": {"type": "user", "userId": u}}
+                             for k, u in zip(keys, user_ids)}}
 
 
 def push(to, text):
@@ -259,16 +287,60 @@ def ai_deadline(text):
         return None, None
 
 
-def create_session(group_id, user_id, title, dl):
+def create_session(group_id, user_id, title, dl, assignees=()):
+    a = ",".join(assignees)
     with _db_lock, db() as c:
-        # tránh tạo trùng: cùng hạn chót, còn đang mở
-        dup = c.execute("SELECT id FROM sessions WHERE group_id=? AND deadline=? AND announced=0",
-                        (group_id, iso(dl))).fetchone()
+        # tránh tạo trùng: cùng hạn chót, cùng người được giao, còn đang mở
+        dup = c.execute("SELECT id FROM sessions WHERE group_id=? AND deadline=? AND announced=0 "
+                        "AND IFNULL(assignees,'')=?", (group_id, iso(dl), a)).fetchone()
         if dup:
             return False
-        c.execute("INSERT INTO sessions (group_id,title,created_by,created_at,deadline) VALUES (?,?,?,?,?)",
-                  (group_id, title, user_id, iso(now()), iso(dl)))
+        c.execute("INSERT INTO sessions (group_id,title,created_by,created_at,deadline,assignees,last_remind) "
+                  "VALUES (?,?,?,?,?,?,?)", (group_id, title, user_id, iso(now()), iso(dl), a, iso(now())))
     return True
+
+
+def resolve_mentions(group_id, text, mentionees):
+    """Lấy userId của những người được @tag (bỏ qua bot và tag @All)."""
+    ids = []
+    for m in mentionees:
+        uid = m.get("userId")
+        if not uid and m.get("type", "user") == "user" and "index" in m:
+            frag = text[m["index"]: m["index"] + m.get("length", 0)]
+            uid = find_person(group_id, frag, [])
+        if uid and uid not in ids:
+            ids.append(uid)
+            remember_member(group_id, uid)
+    return ids
+
+
+def due_notices(group_id):
+    """Các thông báo đến hạn, gửi kèm vào câu trả lời tiếp theo (miễn phí)."""
+    out, n = [], now()
+    with _db_lock, db() as c:
+        sess = c.execute("SELECT * FROM sessions WHERE group_id=? AND announced=0", (group_id,)).fetchall()
+    for s in sess:
+        dl = parse_iso(s["deadline"])
+        if n >= dl:                                     # hết hạn -> báo kết quả
+            with _db_lock, db() as c:
+                c.execute("UPDATE sessions SET announced=1 WHERE id=?", (s["id"],))
+            out.append({"type": "text", "text": status_text(s, final=True)[:4900]})
+            continue
+        assignees = [u for u in (s["assignees"] or "").split(",") if u]
+        if not assignees:
+            continue
+        last = parse_iso(s["last_remind"] or s["created_at"])
+        if n - last < timedelta(hours=1):              # nhắc mỗi tiếng 1 lần
+            continue
+        with _db_lock, db() as c:
+            done = {r["user_id"] for r in c.execute("SELECT user_id FROM checkins WHERE session_id=?", (s["id"],))}
+            c.execute("UPDATE sessions SET last_remind=? WHERE id=?", (iso(n), s["id"]))
+        pending = [u for u in assignees if u not in done]
+        if pending:
+            left = int((dl - n).total_seconds() // 60)
+            out.append(mention_msg(f"⏰ {{TAGS}} nhắc nhẹ: \"{s['title']}\" hạn {dl.strftime('%H:%M')} "
+                                   f"(còn {fmt_late(left)}). Xong thì gửi ảnh hoặc nhắn \"xong\" nhé!", pending))
+    return out[:4]
 
 
 def parse_deadline(args):
@@ -333,6 +405,9 @@ def session_status(session):
         members = c.execute(
             "SELECT * FROM members WHERE group_id=? AND active=1 AND first_seen<=?",
             (gid, session["deadline"])).fetchall()
+    assignees = [u for u in (session["assignees"] or "").split(",") if u]
+    if assignees:
+        members = [{"user_id": u, "name": member_name(gid, u)} for u in assignees]
     names = {m["user_id"]: m["name"] for m in members}
     with _db_lock, db() as c:
         for r in rows:
@@ -348,8 +423,15 @@ def session_status(session):
             on_time.append((names[r["user_id"]], t))
         else:
             late.append((names[r["user_id"]], t, int((t - dl).total_seconds() // 60)))
+    if assignees:
+        rows_ok = [r for r in rows if r["user_id"] in assignees]
+        on_time = [x for x in on_time if x[0] in {names[r["user_id"]] for r in rows_ok}]
+        late = [x for x in late if x[0] in {names[r["user_id"]] for r in rows_ok}]
+        missing = sorted(names[u] for u in assignees if u not in done_ids)
+        return on_time, late, missing
     missing = sorted(m["name"] for m in members
-                     if m["user_id"] not in done_ids and m["user_id"] != session["created_by"])
+                     if m["user_id"] not in done_ids and m["user_id"] != session["created_by"]
+                     and m["user_id"] not in managers(gid))
     return on_time, late, missing
 
 
@@ -512,7 +594,8 @@ Mọi người trả lời: có / xong / ok / đã nộp ... (hoặc gửi ảnh
 /baocao – xếp hạng trễ 7 ngày qua
 /baocao thang – 30 ngày qua
 /baocao tatca – từ trước đến nay
-/thanhvien – danh sách đang theo dõi
+/themtv @A @B @C – quản lý tag để thêm người cần theo dõi
+/thanhvien – danh sách đang theo dõi (không tính quản lý)
 
 Quản lý:
 /quanly – nhận quyền quản lý (người đầu tiên)
@@ -527,7 +610,7 @@ Quản lý nhắn "Hôm nay @Nguyên kiểm soát" (hoặc /kiemsoat @Nguyên)
 /giokiemsoat 07:30 – đổi giờ tự bốc
 /xoatv <tên> – bỏ một người khỏi danh sách
 
-Lưu ý: bot chỉ biết những ai đã từng nhắn trong nhóm. Mời mọi người nhắn "có" một lần để bot ghi nhận."""
+Lưu ý: bot tự ghi nhận người đã nhắn trong nhóm. Muốn thêm ngay không cần chờ nhắn: /themtv rồi @tag mọi người."""
 
 
 # ----------------------------------------------------------------- xử lý sự kiện
@@ -536,7 +619,7 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
     cmd = strip_accents(cmd)
     args = args.strip()
 
-    MANAGER_ONLY = {"/diemdanh", "/dd", "/huy", "/xoatv", "/bocthamks", "/batkiemsoat",
+    MANAGER_ONLY = {"/diemdanh", "/dd", "/huy", "/xoatv", "/themtv", "/bocthamks", "/batkiemsoat",
                     "/tatkiemsoat", "/giokiemsoat", "/themql", "/xoaql"}
     if (cmd in MANAGER_ONLY or (cmd == "/kiemsoat" and args)) and not is_manager(group_id, user_id):
         return reply(token, "⛔ Chỉ quản lý mới dùng được lệnh này.")
@@ -563,6 +646,20 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
         with _db_lock, db() as c:
             c.execute("DELETE FROM managers WHERE group_id=? AND user_id=?", (group_id, uid))
         return reply(token, f"Đã bỏ quyền quản lý của {member_name(group_id, uid)}.")
+
+    if cmd == "/themtv":
+        ids = list(dict.fromkeys(m.get("userId") for m in mentionees if m.get("userId")))
+        if not ids:
+            return reply(token, "Gõ /themtv rồi @tag từng người cần theo dõi (tag được nhiều người trong 1 tin).\n"
+                                "Ví dụ: /themtv @Nguyên @Thảo @Hưng")
+        added = []
+        for uid in ids:
+            with _db_lock, db() as c:
+                c.execute("UPDATE members SET active=1 WHERE group_id=? AND user_id=?", (group_id, uid))
+            added.append(remember_member(group_id, uid, refresh_name=True))
+        total = len([m for m in active_members(group_id) if m["user_id"] not in managers(group_id)])
+        return reply(token, f"✅ Đã thêm {len(added)} người:\n" + "\n".join(f"• {n}" for n in added) +
+                            f"\n\nĐang theo dõi {total} người (không tính quản lý).")
 
     if cmd == "/dsql":
         ms = managers(group_id)
@@ -634,7 +731,8 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
         return reply(token, report_text(group_id, strip_accents(args)))
 
     if cmd == "/thanhvien":
-        ms = active_members(group_id)
+        mgr = managers(group_id)
+        ms = [m for m in active_members(group_id) if m["user_id"] not in mgr]
         body = "\n".join(f"{i}. {m['name']}" for i, m in enumerate(ms, 1)) or "(chưa có ai)"
         return reply(token, f"👥 Đang theo dõi {len(ms)} người:\n{body}")
 
@@ -652,7 +750,19 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
 
 
 def try_checkin(group_id, user_id, name, text, token, is_image=False):
-    s = latest_session(group_id)
+    s = None
+    with _db_lock, db() as c:
+        for r in c.execute("SELECT * FROM sessions WHERE group_id=? AND assignees LIKE ? ORDER BY deadline",
+                           (group_id, f"%{user_id}%")).fetchall():
+            if user_id in r["assignees"].split(",") and not c.execute(
+                    "SELECT 1 FROM checkins WHERE session_id=? AND user_id=?", (r["id"], user_id)).fetchone() \
+                    and now() <= parse_iso(r["deadline"]) + timedelta(hours=24):
+                s = r
+                break
+    if s is None:
+        s = latest_session(group_id)
+        if s and (s["assignees"] or "") and user_id not in s["assignees"].split(","):
+            return                                   # việc giao riêng cho người khác
     if not s or now() > parse_iso(s["deadline"]) + timedelta(hours=24):
         return
     ok = is_image or is_simple_checkin(text) or ai_is_checkin(text, s["title"])
@@ -669,7 +779,27 @@ def try_checkin(group_id, user_id, name, text, token, is_image=False):
         reply(token, f"⚠️ {name} điểm danh TRỄ {fmt_late(mins)} (hạn {fmt_time(dl)})")
 
 
+def _send_reply_with_notices(token, msgs):
+    if getattr(_ctx, "token", None) == token and not getattr(_ctx, "used", True):
+        _ctx.used = True
+        msgs = msgs + due_notices(_ctx.group_id)
+    _send_reply(token, msgs)
+
+
 def handle_event(ev):
+    src = ev.get("source", {})
+    group_id = src.get("groupId") or src.get("roomId")
+    token = ev.get("replyToken")
+    _ctx.token, _ctx.group_id, _ctx.used = token, group_id, not (group_id and token)
+    try:
+        _handle_event(ev)
+    finally:
+        if not _ctx.used:                               # không ai cần trả lời -> vẫn gửi nhắc ké nếu đến hạn
+            _ctx.used = True
+            _send_reply(token, due_notices(group_id))
+
+
+def _handle_event(ev):
     src = ev.get("source", {})
     group_id = src.get("groupId") or src.get("roomId")
     token = ev.get("replyToken")
@@ -711,7 +841,15 @@ def handle_event(ev):
             uid = find_person(group_id, text, mentionees)
             if uid:
                 return reply(token, controller_text(set_controller(group_id, uid)))
-        title, dl = auto_deadline(text) if manager else (None, None)
+        plain = re.sub(r"@\S+", " ", text)              # bỏ tên được tag trước khi đọc giờ
+        title, dl = auto_deadline(plain) if manager else (None, None)
+        tagged = resolve_mentions(group_id, text, mentionees) if dl else []
+        if dl and tagged:                                   # giao riêng cho leader được tag
+            if create_session(group_id, user_id, title, dl, tagged):
+                return _send_reply_with_notices(token, [mention_msg(
+                    f"📌 Đã giao {{TAGS}}: \"{title}\"\n⏰ Hạn chót: {fmt_time(dl)}\n"
+                    f"Bot sẽ nhắc mỗi tiếng đến khi xong. Xong thì gửi ảnh hoặc nhắn \"xong\".", tagged)])
+            return
         if dl:
             if create_session(group_id, user_id, title, dl):
                 n = len(active_members(group_id))
@@ -745,6 +883,9 @@ def health():
 # ----------------------------------------------------------------- báo khi hết hạn
 def deadline_watcher():
     while True:
+        if not PUSH_MODE:          # chế độ miễn phí: mọi thông báo được gửi kèm ("nhắc ké")
+            time.sleep(60)
+            continue
         try:
             with _db_lock, db() as c:
                 due = c.execute("SELECT * FROM sessions WHERE announced=0 AND deadline<=?",
