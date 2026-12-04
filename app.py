@@ -959,16 +959,22 @@ Trả về DUY NHẤT một JSON:
 
 def ai_read_table(img_bytes):
     if GEMINI_API_KEY:
-        r = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-            params={"key": GEMINI_API_KEY}, timeout=90,
-            json={"contents": [{"parts": [
-                      {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(img_bytes).decode()}},
-                      {"text": VISION_PROMPT}]}],
-                  "generationConfig": {"responseMimeType": "application/json", "temperature": 0}})
-        r.raise_for_status()
-        raw = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
-        return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+        body = {"contents": [{"parts": [
+                    {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(img_bytes).decode()}},
+                    {"text": VISION_PROMPT}]}],
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0}}
+        last_err = ""
+        for model in dict.fromkeys([GEMINI_MODEL, "gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]):
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              params={"key": GEMINI_API_KEY}, json=body, timeout=90)
+            if getattr(r, "status_code", 200) == 404:          # tên mẫu không còn -> thử mẫu khác
+                last_err = f"model {model} not found"
+                continue
+            if getattr(r, "status_code", 200) >= 300:
+                raise RuntimeError(f"Gemini {r.status_code}: {getattr(r, 'text', '')[:150]}")
+            raw = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
+            return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+        raise RuntimeError(last_err)
     r = requests.post(
         "https://api.anthropic.com/v1/messages", timeout=90,
         headers={"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01",
@@ -1054,10 +1060,14 @@ def analyze_image_async(group_id, msg_id, token):
         try:
             data = ai_read_table(download_content(msg_id))
             msgs = table_messages(group_id, data)
-            if msgs:
-                _send_reply(token, msgs[:5])
+            _send_reply(token, msgs[:5] if msgs else [{"type": "text", "text":
+                        "🤔 Ảnh này không giống bảng số liệu (bảng Nhân viên hoặc bảng Chương trình) nên bot bỏ qua."}])
         except Exception as e:
             print("vision error:", e)
+            err = str(e)
+            hint = ("Mã Gemini sai hoặc chưa bật" if "400" in err or "403" in err or "API key" in err else
+                    "Gemini đang quá tải / hết lượt miễn phí hôm nay, thử lại sau" if "429" in err else err[:150])
+            _send_reply(token, [{"type": "text", "text": f"⚠️ Bot chưa đọc được ảnh: {hint}"}])
     threading.Thread(target=work, daemon=True).start()
 
 
@@ -1469,6 +1479,8 @@ def _handle_event(ev):
         if (GEMINI_API_KEY or ANTHROPIC_API_KEY) and managers(group_id) and is_manager(group_id, user_id):
             _ctx.used = True                       # trả lời sau khi AI đọc xong
             return analyze_image_async(group_id, msg["id"], token)
+        if (GEMINI_API_KEY or ANTHROPIC_API_KEY) and not managers(group_id) and not latest_session(group_id):
+            return reply(token, "📷 Muốn bot đọc ảnh số liệu: quản lý gõ /quanly trước, rồi gửi lại ảnh.")
         return try_checkin(group_id, user_id, name, "", token, is_image=True)
     if msg.get("type") == "file" and msg.get("fileName", "").lower().endswith((".xlsx", ".xlsm")):
         if not is_manager(group_id, user_id):
