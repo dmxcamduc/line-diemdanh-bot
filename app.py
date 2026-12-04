@@ -34,6 +34,9 @@ LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
 LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 AI_MODEL = os.environ.get("AI_MODEL", "claude-haiku-5-5")
+VISION_MODEL = os.environ.get("VISION_MODEL", "claude-sonnet-5-5")   # đọc bảng số liệu trong ảnh (trả phí)
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")                 # Google Gemini – có gói miễn phí
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Ho_Chi_Minh"))
 DB_PATH = os.environ.get("DB_PATH", "data/diemdanh.db")
 
@@ -942,6 +945,122 @@ def serve_image(name):
     return send_file(path, mimetype="image/jpeg")
 
 
+# ----------------------------------------------------------------- AI đọc ảnh bảng số liệu
+VISION_PROMPT = """Ảnh là bảng số liệu bán hàng của siêu thị. Đọc CHÍNH XÁC từng con số, không đoán số bị mờ.
+Trả về DUY NHẤT một JSON:
+{"programs": [ {"name": "...", "target": số, "done": số, "missing": số, "pct": số, "forecast": số, "status": "ĐẠT|CẬN ĐÍCH|CHƯA ĐẠT"} ],
+ "staff": [ {"name": "họ tên đầy đủ", "coef": số, "target": số, "lk": số, "remain": số, "pct": số, "forecast": số, "status": "ĐẠT|KHÔNG ĐẠT|OFF|OFF (có DT)"} ],
+ "comment": "nhận xét ngắn 2-3 câu tiếng Việt về tình hình, nhấn vào nhóm thiếu nhiều nhất"}
+- "programs": bảng theo Chương trình / nhóm hàng (cột Target ngày, Thực hiện hôm nay, Còn thiếu, % hoàn thành, % dự kiến cả ngày, Đánh giá). pct và forecast là số phần trăm (vd 92).
+- "staff": bảng theo Nhân viên (Hệ số, Target ngày, Lũy kế, Còn lại, % HT, Dự kiến cuối ngày, Đạt hay không). pct là số phần trăm.
+- Bảng nào không có trong ảnh thì để mảng rỗng. Nếu ảnh không phải bảng số liệu bán hàng thì trả {"programs": [], "staff": []}.
+- Bỏ dòng TỔNG / TỔNG KẾT."""
+
+
+def ai_read_table(img_bytes):
+    if GEMINI_API_KEY:
+        r = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+            params={"key": GEMINI_API_KEY}, timeout=90,
+            json={"contents": [{"parts": [
+                      {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(img_bytes).decode()}},
+                      {"text": VISION_PROMPT}]}],
+                  "generationConfig": {"responseMimeType": "application/json", "temperature": 0}})
+        r.raise_for_status()
+        raw = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
+        return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+    r = requests.post(
+        "https://api.anthropic.com/v1/messages", timeout=90,
+        headers={"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01",
+                 "content-type": "application/json"},
+        json={"model": VISION_MODEL, "max_tokens": 3000, "messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                         "data": base64.b64encode(img_bytes).decode()}},
+            {"type": "text", "text": VISION_PROMPT}]}]})
+    r.raise_for_status()
+    raw = "".join(b.get("text", "") for b in r.json().get("content", []))
+    return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+
+
+def num(x):
+    try:
+        return float(str(x).replace(",", "").replace("%", "").strip())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def fmt_num(x):
+    x = num(x)
+    return f"{x:.0f}" if abs(x - round(x)) < 0.005 else f"{x:.2f}".rstrip("0").rstrip(".")
+
+
+def table_messages(group_id, data):
+    """Từ dữ liệu AI đọc được -> tin nhắn: DT chưa đạt (tag, trừ OFF) + nhóm hàng chưa đạt."""
+    msgs, ids = [], (load_report(group_id) or {}).get("ids", {})
+    staff = data.get("staff") or []
+    if staff:
+        off = [x for x in staff if "OFF" in str(x.get("status", "")).upper() or num(x.get("coef", 1)) == 0]
+        work = [x for x in staff if x not in off]
+        fail = sorted([x for x in work if "KHONG" in strip_accents(str(x.get("status", ""))).upper()
+                       or "KHÔNG" in str(x.get("status", "")).upper()], key=lambda x: -num(x.get("remain")))
+        tags, lines = [], [f"💰 DOANH THU NHÂN VIÊN: đạt {len(work) - len(fail)}/{len(work)} bạn"]
+        if fail:
+            lines.append("\n🔴 Chưa đạt:")
+            for x in fail:
+                short = str(x.get("name", "")).split()[-1] if x.get("name") else "?"
+                uid = staff_uid(group_id, short, ids)
+                who = "{L%d}" % len(tags) if uid else x.get("name")
+                if uid:
+                    tags.append(uid)
+                lines.append(f"• {who}: còn {fmt_num(x.get('remain'))}tr ({fmt_num(x.get('pct'))}% · "
+                             f"dự kiến {fmt_num(x.get('forecast'))}/{fmt_num(x.get('target'))}tr)")
+            lines.append("Cố lên các bạn ơi 💪")
+        else:
+            lines.append("\n🎉 Tất cả các bạn đi làm đều ĐẠT. Tuyệt vời!")
+        if off:
+            lines.append("\n(OFF: " + ", ".join(str(x.get("name", "")).split()[-1] for x in off) + ")")
+        text = "\n".join(lines)
+        msgs.append(mention_msg(text, tags) if tags else {"type": "text", "text": text})
+    progs = data.get("programs") or []
+    if progs:
+        st = lambda x: strip_accents(str(x.get("status", "")))
+        ok = [x for x in progs if st(x) == "dat"]
+        near = [x for x in progs if "can" in st(x)]
+        bad = sorted([x for x in progs if "chua" in st(x)], key=lambda x: (num(x.get("pct")), -num(x.get("missing"))))
+        lines = [f"📦 NHÓM HÀNG HÔM NAY: ✅ Đạt {len(ok)} · 🟡 Cận đích {len(near)} · 🔴 Chưa đạt {len(bad)}"]
+        if near:
+            lines.append("\n🟡 Cận đích – đẩy thêm chút là đạt:")
+            lines += [f"• {x['name']}: còn thiếu {fmt_num(x.get('missing'))} ({fmt_num(x.get('pct'))}%, "
+                      f"dự kiến {fmt_num(x.get('forecast'))}%)" for x in near]
+        if bad:
+            zero = [x for x in bad if num(x.get("done")) == 0]
+            some = [x for x in bad if num(x.get("done")) > 0]
+            if some:
+                lines.append("\n🔴 Chưa đạt – đã có số, cần tăng tốc:")
+                lines += [f"• {x['name']}: {fmt_num(x.get('done'))}/{fmt_num(x.get('target'))}, còn thiếu "
+                          f"{fmt_num(x.get('missing'))} (dự kiến {fmt_num(x.get('forecast'))}%)" for x in some]
+            if zero:
+                lines.append("\n⚪ Chưa phát sinh (0%):")
+                lines += [f"• {x['name']}: còn thiếu {fmt_num(x.get('missing'))}" for x in zero]
+        if data.get("comment"):
+            lines.append("\n💬 Nhận xét: " + str(data["comment"]).strip())
+        msgs.append({"type": "text", "text": "\n".join(lines)[:4900]})
+    return msgs
+
+
+def analyze_image_async(group_id, msg_id, token):
+    """Chạy nền (AI đọc ảnh mất vài giây) rồi trả lời vào nhóm."""
+    def work():
+        try:
+            data = ai_read_table(download_content(msg_id))
+            msgs = table_messages(group_id, data)
+            if msgs:
+                _send_reply(token, msgs[:5])
+        except Exception as e:
+            print("vision error:", e)
+    threading.Thread(target=work, daemon=True).start()
+
+
 HELP = """🤖 BOT ĐIỂM DANH – HƯỚNG DẪN
 
 Tạo điểm danh:
@@ -972,6 +1091,9 @@ Quản lý:
 /quanly – nhận quyền quản lý (người đầu tiên)
 /themql @Tên · /xoaql @Tên · /dsql
 Chỉ quản lý được giao việc, giao người kiểm soát, /huy, /xoatv và đổi cài đặt.
+
+Ảnh số liệu ngày (cần GEMINI_API_KEY – miễn phí):
+Quản lý gửi ảnh bảng Chương trình / bảng Nhân viên → bot đọc, tag bạn DT chưa đạt (trừ OFF), nhận xét nhóm hàng chưa đạt
 
 Sổ tay (lưu dữ liệu, gõ lệnh lấy ra):
 /luu Từ khóa (xuống dòng) Nội dung – lưu chữ (quản lý)
@@ -1344,6 +1466,9 @@ def _handle_event(ev):
             except Exception as e:
                 print("save image error:", e)
                 return reply(token, "Không lưu được ảnh, thử lại nhé.")
+        if (GEMINI_API_KEY or ANTHROPIC_API_KEY) and managers(group_id) and is_manager(group_id, user_id):
+            _ctx.used = True                       # trả lời sau khi AI đọc xong
+            return analyze_image_async(group_id, msg["id"], token)
         return try_checkin(group_id, user_id, name, "", token, is_image=True)
     if msg.get("type") == "file" and msg.get("fileName", "").lower().endswith((".xlsx", ".xlsm")):
         if not is_manager(group_id, user_id):
