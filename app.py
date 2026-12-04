@@ -684,7 +684,7 @@ def basic_messages(group_id, data):
         lines.append(f"{'🔴' if dt_weak else '🟢'} {who}: {dt_txt} · yếu {n_weak}/{total} nhóm hàng")
     n_dt = sum(1 for r in rows if r[2])
     lines += ["", f"Doanh thu yếu: {n_dt}/{len(rows)} bạn.",
-              "Xem chi tiết: /yeu nhom · Từng bạn: /yeu Tên"]
+              "Từng nhóm hàng: gõ đúng tên nhóm (vd ĐIỆN TỬ) · Từng bạn: /yeu Tên"]
     text = "\n".join(lines)
     return [mention_msg(text, tags) if tags else {"type": "text", "text": text}]
 
@@ -738,6 +738,44 @@ def weak_messages(group_id, data, who=None):
     return msgs[:4]
 
 
+def find_groups(data, arg):
+    """Tìm nhóm hàng theo số (4, 04) hoặc tên (điện tử, laptop, smf...)."""
+    norm = lambda x: re.sub(r"[^a-z0-9]+", " ", strip_accents(x)).strip()
+    a = norm(arg)
+    if not a:
+        return []
+    if a.isdigit():
+        return [g for g in data["groups"] if g["no"].lstrip("0") == a.lstrip("0")]
+    exact = [g for g in data["groups"] if norm(g["name"]) == a]
+    if exact:
+        return exact
+    return [g for g in data["groups"] if a in norm(g["name"]) or
+            all(w in norm(g["name"]).split() for w in a.split())]
+
+
+def group_message(group_id, data, g):
+    """Báo riêng 1 nhóm hàng: tag ledger + tag các bạn yếu."""
+    tags, lines = [], []
+    def tag(name):
+        uid = staff_uid(group_id, name, data["ids"])
+        if uid:
+            tags.append(uid)
+            return "{L%d}" % (len(tags) - 1)
+        return name
+    lines.append(f"📦 NHÓM {g['no']} – {g['name']}" + (f" (chốt {data['date']})" if data.get("date") else ""))
+    lines.append(f"Ledger: {tag(g['ledger'])}")
+    weak = sorted(g["weak"], key=lambda w: w[2])
+    if not weak:
+        lines.append("\n✅ Không bạn nào yếu nhóm này. Tuyệt vời!")
+    else:
+        lines.append(f"\n🔻 Yếu {len(weak)}/{g['staff']} bạn (HT hiện tại · dự kiến cuối tháng):")
+        for w in weak:
+            lines.append(f"• {tag(w[0])}: {pct(w[1])} · {pct(w[2])}")
+        lines.append("\nLedger đẩy giúp các bạn nhé 💪")
+    text = "\n".join(lines)
+    return mention_msg(text, tags) if tags else {"type": "text", "text": text}
+
+
 def save_report(group_id, data):
     with _db_lock, db() as c:
         c.execute("INSERT OR REPLACE INTO reports VALUES (?,?,?)", (group_id, json.dumps(data), iso(now())))
@@ -770,7 +808,10 @@ Mọi người trả lời: có / xong / ok / đã nộp ... (hoặc gửi ảnh
 
 Thi đua nhóm hàng:
 Quản lý gửi file Excel thi đua vào nhóm → bot báo: doanh thu yếu + số nhóm hàng yếu /20 của từng bạn
-/yeu – xem lại · /yeu nhom – chi tiết theo nhóm hàng (tag ledger) · /yeu Nguyên – các nhóm hàng Nguyên yếu
+/yeu – xem lại · /yeu nhom – tất cả nhóm hàng
+Gõ đúng tên nhóm hàng (vd: ĐIỆN TỬ, LAPTOP, SMF - TAB ANDROID) – đọc riêng nhóm đó, tag ledger + các bạn yếu
+(hoặc /yeu 01, /yeu smf)
+/yeu Nguyên – các nhóm hàng Nguyên yếu
 
 /ketqua – xem ai đúng giờ, trễ, chưa điểm danh
 /baocao – xếp hạng trễ 7 ngày qua
@@ -905,7 +946,14 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
             return _send_reply_with_notices(token, basic_messages(group_id, data))
         if a in ("nhom", "nhom hang", "chi tiet", "chitiet"):
             return _send_reply_with_notices(token, weak_messages(group_id, data))
-        return _send_reply_with_notices(token, weak_messages(group_id, data, who=args))
+        gs = find_groups(data, re.sub(r"^\s*nh[oó]m\s*", "", args, flags=re.I))
+        if gs:                                            # tên/số nhóm hàng
+            return _send_reply_with_notices(token, [group_message(group_id, data, g) for g in gs[:4]])
+        out = weak_messages(group_id, data, who=args)     # tên nhân viên
+        if "Không thấy" in out[0].get("text", ""):
+            names = ", ".join(f"{g['no']} {g['name']}" for g in data["groups"])
+            return reply(token, f"Không thấy nhóm hàng hay nhân viên \"{args}\".\nCác nhóm hàng: {names}")
+        return _send_reply_with_notices(token, out)
 
     if cmd == "/huy":
         s = latest_session(group_id)
@@ -1050,6 +1098,15 @@ def _handle_event(ev):
                                     f"Gửi ảnh hoặc nhắn \"xong\" để điểm danh. Đang theo dõi {n} người.\n"
                                     f"(Nhầm thì gõ /huy để hủy)")
             return
+        # Gõ đúng tên nhóm hàng (vd "ĐIỆN TỬ", "smf tab android") -> đọc riêng nhóm đó
+        if len(text) <= 40:
+            data = load_report(group_id)
+            if data:
+                norm = lambda x: re.sub(r"[^a-z0-9]+", " ", strip_accents(x)).strip()
+                key = norm(re.sub(r"^\s*nh[oó]m\s*", "", text, flags=re.I))
+                gs = [g for g in data["groups"] if norm(g["name"]) == key]
+                if gs:
+                    return _send_reply_with_notices(token, [group_message(group_id, data, g) for g in gs])
         return try_checkin(group_id, user_id, name, text, token)
     if msg.get("type") == "image":
         return try_checkin(group_id, user_id, name, "", token, is_image=True)
