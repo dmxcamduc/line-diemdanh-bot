@@ -70,6 +70,9 @@ def init_db():
                 group_id TEXT, user_id TEXT, PRIMARY KEY (group_id, user_id));
             CREATE TABLE IF NOT EXISTS ks_history (
                 group_id TEXT, user_id TEXT, date TEXT);
+            CREATE TABLE IF NOT EXISTS schedules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT, hm TEXT, text TEXT,
+                last_date TEXT, pending_date TEXT);
             CREATE TABLE IF NOT EXISTS reports (
                 group_id TEXT PRIMARY KEY, data TEXT, at TEXT);
             CREATE TABLE IF NOT EXISTS checkins (
@@ -138,8 +141,77 @@ def mention_msg(template, user_ids):
 
 
 def push(to, text):
-    requests.post(f"{LINE_API}/message/push", headers=line_headers(), timeout=10,
-                  json={"to": to, "messages": [{"type": "text", "text": text[:4900]}]})
+    try:
+        r = requests.post(f"{LINE_API}/message/push", headers=line_headers(), timeout=10,
+                          json={"to": to, "messages": [{"type": "text", "text": text[:4900]}]})
+        if getattr(r, "status_code", 200) >= 300:
+            print("push failed:", r.status_code, getattr(r, "text", "")[:200])
+            return False
+        return True
+    except requests.RequestException as e:
+        print("push error:", e)
+        return False
+
+
+# Lịch mặc định cài sẵn (không cần gõ lệnh): (tên nhóm chứa..., giờ, nội dung)
+DEFAULT_SCHEDULES = [
+    ("282 Truong Chinh", "22:45", "Hết giờ làm việc chúc team ngủ ngon mai cố gắng đạt mục tiêu nhé"),
+]
+_checked_groups = set()
+
+
+def group_name(group_id):
+    try:
+        r = requests.get(f"{LINE_API}/group/{group_id}/summary", headers=line_headers(), timeout=10)
+        if getattr(r, "status_code", 200) < 300:
+            return r.json().get("groupName", "")
+    except Exception:
+        pass
+    return ""
+
+
+def ensure_default_schedules():
+    """Tự đặt lịch mặc định cho nhóm có tên khớp (chỉ 1 lịch, không trùng)."""
+    with _db_lock, db() as c:
+        gids = [r["group_id"] for r in c.execute("SELECT group_id FROM groups")]
+    for gid in gids:
+        if gid in _checked_groups:
+            continue
+        name = strip_accents(group_name(gid))
+        if not name:
+            continue                      # chưa lấy được tên, thử lại lần sau
+        _checked_groups.add(gid)
+        for key, hm, text in DEFAULT_SCHEDULES:
+            if strip_accents(key) not in name:
+                continue
+            with _db_lock, db() as c:
+                if c.execute("SELECT 1 FROM schedules WHERE group_id=? AND hm=? AND text=?",
+                             (gid, hm, text)).fetchone():
+                    continue
+                n = now()
+                last = n.strftime("%Y-%m-%d") if n.strftime("%H:%M") > hm else None
+                c.execute("INSERT INTO schedules (group_id,hm,text,last_date) VALUES (?,?,?,?)",
+                          (gid, hm, text, last))
+                print("default schedule added for", gid)
+
+
+def run_schedules():
+    """Tin nhắn hằng ngày đúng giờ (push). Nếu hết hạn mức tin -> gửi kèm tin nhắn kế tiếp trong ngày."""
+    n = now()
+    today, hm = n.strftime("%Y-%m-%d"), n.strftime("%H:%M")
+    with _db_lock, db() as c:
+        due = c.execute("SELECT * FROM schedules WHERE (last_date IS NULL OR last_date<>?) AND hm<=?",
+                        (today, hm)).fetchall()
+    for sc in due:
+        h, m = map(int, sc["hm"].split(":"))
+        late = (n - n.replace(hour=h, minute=m, second=0, microsecond=0)).total_seconds()
+        with _db_lock, db() as c:
+            c.execute("UPDATE schedules SET last_date=? WHERE id=?", (today, sc["id"]))
+        if late > 3600:            # bot khởi động lại quá trễ -> bỏ qua hôm nay
+            continue
+        if not push(sc["group_id"], sc["text"]):
+            with _db_lock, db() as c:
+                c.execute("UPDATE schedules SET pending_date=? WHERE id=?", (today, sc["id"]))
 
 
 def get_name(group_id, user_id):
@@ -327,6 +399,10 @@ def due_notices(group_id):
     """Các thông báo đến hạn, gửi kèm vào câu trả lời tiếp theo (miễn phí)."""
     out, n = [], now()
     with _db_lock, db() as c:
+        for sc in c.execute("SELECT * FROM schedules WHERE group_id=? AND pending_date=?",
+                            (group_id, n.strftime("%Y-%m-%d"))).fetchall():
+            out.append({"type": "text", "text": sc["text"]})
+            c.execute("UPDATE schedules SET pending_date=NULL WHERE id=?", (sc["id"],))
         sess = c.execute("SELECT * FROM sessions WHERE group_id=? AND announced=0", (group_id,)).fetchall()
     for s in sess:
         dl = parse_iso(s["deadline"])
@@ -825,6 +901,9 @@ Quản lý:
 /themql @Tên · /xoaql @Tên · /dsql
 Chỉ quản lý được giao việc, giao người kiểm soát, /huy, /xoatv và đổi cài đặt.
 
+Lịch nhắc hằng ngày (đúng giờ):
+/lichnhac 22:45 Nội dung · /dslich · /xoalich <số>
+
 Người kiểm soát:
 Quản lý nhắn "Hôm nay @Nguyên kiểm soát" (hoặc /kiemsoat @Nguyên)
 /kiemsoat – xem người kiểm soát hôm nay
@@ -842,7 +921,7 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
     cmd = strip_accents(cmd)
     args = args.strip()
 
-    MANAGER_ONLY = {"/diemdanh", "/dd", "/huy", "/xoatv", "/themtv", "/bocthamks", "/batkiemsoat",
+    MANAGER_ONLY = {"/diemdanh", "/dd", "/huy", "/xoatv", "/themtv", "/lichnhac", "/xoalich", "/bocthamks", "/batkiemsoat",
                     "/tatkiemsoat", "/giokiemsoat", "/themql", "/xoaql"}
     if (cmd in MANAGER_ONLY or (cmd == "/kiemsoat" and args)) and not is_manager(group_id, user_id):
         return reply(token, "⛔ Chỉ quản lý mới dùng được lệnh này.")
@@ -936,6 +1015,36 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
             c.execute("UPDATE groups SET ks_enabled=? WHERE group_id=?", (on, group_id))
         return reply(token, "✅ Đã bật: mỗi ngày bot tự bốc ngẫu nhiên nếu quản lý chưa chỉ định." if on
                      else "⏸ Đã tắt bốc thăm người kiểm soát.")
+
+    if cmd == "/lichnhac":
+        mt = re.match(r"^(\d{1,2})\s*[:hg]\s*(\d{2})?\s+(.+)$", args, flags=re.S)
+        if not mt or int(mt.group(1)) > 23 or int(mt.group(2) or 0) > 59:
+            return reply(token, "Cú pháp: /lichnhac 22:45 Nội dung tin nhắn\n"
+                                "Ví dụ: /lichnhac 22h45 Hết giờ làm việc chúc team ngủ ngon")
+        hm = f"{int(mt.group(1)):02d}:{int(mt.group(2) or 0):02d}"
+        text = mt.group(3).strip().strip('"“”')
+        n = now()
+        with _db_lock, db() as c:
+            # đã qua giờ hôm nay -> bắt đầu từ ngày mai
+            last = n.strftime("%Y-%m-%d") if n.strftime("%H:%M") >= hm else None
+            c.execute("INSERT INTO schedules (group_id,hm,text,last_date) VALUES (?,?,?,?)",
+                      (group_id, hm, text, last))
+        return reply(token, f"⏰ Đã đặt lịch: đúng {hm} hằng ngày bot gửi:\n\"{text}\"\n\n"
+                            f"Xem lịch: /dslich · Xóa: /xoalich <số>")
+
+    if cmd == "/dslich":
+        with _db_lock, db() as c:
+            rows = c.execute("SELECT * FROM schedules WHERE group_id=? ORDER BY hm", (group_id,)).fetchall()
+        if not rows:
+            return reply(token, "Chưa có lịch nhắc nào. Đặt lịch: /lichnhac 22:45 Nội dung")
+        return reply(token, "⏰ Lịch nhắc hằng ngày:\n" +
+                     "\n".join(f"{r['id']}. {r['hm']} – {r['text'][:80]}" for r in rows))
+
+    if cmd == "/xoalich":
+        with _db_lock, db() as c:
+            n_del = c.execute("DELETE FROM schedules WHERE group_id=? AND id=?",
+                              (group_id, args.strip() or "-1")).rowcount
+        return reply(token, "🗑 Đã xóa lịch." if n_del else "Không thấy lịch số đó. Xem số bằng /dslich")
 
     if cmd == "/yeu":
         data = load_report(group_id)
@@ -1145,8 +1254,13 @@ def health():
 # ----------------------------------------------------------------- báo khi hết hạn
 def deadline_watcher():
     while True:
-        if not PUSH_MODE:          # chế độ miễn phí: mọi thông báo được gửi kèm ("nhắc ké")
-            time.sleep(60)
+        try:
+            ensure_default_schedules()
+            run_schedules()        # tin nhắn hằng ngày luôn gửi đúng giờ
+        except Exception as e:
+            print("Schedule error:", e)
+        if not PUSH_MODE:          # chế độ miễn phí: các thông báo khác gửi kèm ("nhắc ké")
+            time.sleep(20)
             continue
         try:
             with _db_lock, db() as c:
