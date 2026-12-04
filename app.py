@@ -73,6 +73,9 @@ def init_db():
             CREATE TABLE IF NOT EXISTS schedules (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT, hm TEXT, text TEXT,
                 last_date TEXT, pending_date TEXT);
+            CREATE TABLE IF NOT EXISTS notes (
+                group_id TEXT, key TEXT, label TEXT, text TEXT, image TEXT, updated TEXT,
+                PRIMARY KEY (group_id, key));
             CREATE TABLE IF NOT EXISTS reports (
                 group_id TEXT PRIMARY KEY, data TEXT, at TEXT);
             CREATE TABLE IF NOT EXISTS checkins (
@@ -414,17 +417,19 @@ def due_notices(group_id):
         assignees = [u for u in (s["assignees"] or "").split(",") if u]
         if not assignees:
             continue
-        last = parse_iso(s["last_remind"] or s["created_at"])
-        if n - last < timedelta(hours=1):              # nhắc mỗi tiếng 1 lần
+        # nhắc đúng 1 lần, khi còn <= 30 phút tới hạn (giao sát giờ < 30 phút thì không nhắc)
+        if s["last_remind"] == "T30" or n < dl - timedelta(minutes=30) \
+                or parse_iso(s["created_at"]) >= dl - timedelta(minutes=30):
             continue
         with _db_lock, db() as c:
             done = {r["user_id"] for r in c.execute("SELECT user_id FROM checkins WHERE session_id=?", (s["id"],))}
-            c.execute("UPDATE sessions SET last_remind=? WHERE id=?", (iso(n), s["id"]))
+            c.execute("UPDATE sessions SET last_remind='T30' WHERE id=?", (s["id"],))
         pending = [u for u in assignees if u not in done]
         if pending:
-            left = int((dl - n).total_seconds() // 60)
-            out.append(mention_msg(f"⏰ {{TAGS}} nhắc nhẹ: \"{s['title']}\" hạn {dl.strftime('%H:%M')} "
-                                   f"(còn {fmt_late(left)}). Xong thì gửi ảnh hoặc nhắn \"xong\" nhé!", pending))
+            left = max(int((dl - n).total_seconds() // 60), 1)
+            out.append(mention_msg(f"⏰ {{TAGS}} còn {fmt_late(left)} nữa là hết hạn \"{s['title']}\" "
+                                   f"({dl.strftime('%H:%M')}). Xong chưa nhé? Xong thì gửi ảnh hoặc nhắn \"xong\".",
+                                   pending))
     return out[:4]
 
 
@@ -870,6 +875,73 @@ def download_content(message_id):
     return r.content
 
 
+# ----------------------------------------------------------------- sổ tay: lưu dữ liệu, gõ lệnh lấy ra
+from flask import send_file
+
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+IMG_DIR = os.path.join(os.path.dirname(DB_PATH) or ".", "images")
+_pending_img = {}        # (group_id, user_id) -> (key, label, hết hạn)
+
+
+def note_key(x):
+    return re.sub(r"[^a-z0-9]+", "", strip_accents(x))
+
+
+def base_url():
+    if PUBLIC_URL:
+        return PUBLIC_URL
+    try:
+        return "https://" + request.host
+    except RuntimeError:
+        return ""
+
+
+def save_note(group_id, label, text=None, image=None):
+    key = note_key(label)
+    with _db_lock, db() as c:
+        old = c.execute("SELECT * FROM notes WHERE group_id=? AND key=?", (group_id, key)).fetchone()
+        t = text if text is not None else (old["text"] if old else None)
+        im = image if image is not None else (old["image"] if old else None)
+        c.execute("INSERT OR REPLACE INTO notes VALUES (?,?,?,?,?,?)", (group_id, key, label, t, im, iso(now())))
+
+
+def note_messages(group_id, label):
+    with _db_lock, db() as c:
+        r = c.execute("SELECT * FROM notes WHERE group_id=? AND key=?", (group_id, note_key(label))).fetchone()
+        if not r:   # tìm gần đúng
+            rows = c.execute("SELECT * FROM notes WHERE group_id=?", (group_id,)).fetchall()
+            hits = [x for x in rows if note_key(label) and note_key(label) in x["key"]]
+            r = hits[0] if len(hits) == 1 else None
+    if not r:
+        return None
+    msgs = []
+    if r["text"]:
+        msgs.append({"type": "text", "text": f"📌 {r['label']}\n\n{r['text']}"[:4900]})
+    if r["image"]:
+        url = f"{base_url()}/img/{r['image']}"
+        msgs.append({"type": "image", "originalContentUrl": url, "previewImageUrl": url})
+    return msgs
+
+
+def notes_list(group_id):
+    with _db_lock, db() as c:
+        rows = c.execute("SELECT * FROM notes WHERE group_id=? ORDER BY label", (group_id,)).fetchall()
+    if not rows:
+        return "Sổ tay trống. Quản lý lưu bằng: /luu Từ khóa Nội dung"
+    return "📒 SỔ TAY (gõ /xem + từ khóa):\n" + "\n".join(
+        f"• {r['label']}" + (" 🖼" if r["image"] else "") for r in rows)
+
+
+@app.get("/img/<name>")
+def serve_image(name):
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+\.jpg", name):
+        abort(404)
+    path = os.path.join(IMG_DIR, name)
+    if not os.path.exists(path):
+        abort(404)
+    return send_file(path, mimetype="image/jpeg")
+
+
 HELP = """🤖 BOT ĐIỂM DANH – HƯỚNG DẪN
 
 Tạo điểm danh:
@@ -901,6 +973,11 @@ Quản lý:
 /themql @Tên · /xoaql @Tên · /dsql
 Chỉ quản lý được giao việc, giao người kiểm soát, /huy, /xoatv và đổi cài đặt.
 
+Sổ tay (lưu dữ liệu, gõ lệnh lấy ra):
+/luu Từ khóa (xuống dòng) Nội dung – lưu chữ (quản lý)
+/luu Từ khóa rồi gửi ảnh – lưu ảnh (quản lý)
+/xem Từ khóa – bot đưa ra · /sotay – danh sách · /xoaluu Từ khóa
+
 Lịch nhắc hằng ngày (đúng giờ):
 /lichnhac 22:45 Nội dung · /dslich · /xoalich <số>
 
@@ -921,7 +998,7 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
     cmd = strip_accents(cmd)
     args = args.strip()
 
-    MANAGER_ONLY = {"/diemdanh", "/dd", "/huy", "/xoatv", "/themtv", "/lichnhac", "/xoalich", "/bocthamks", "/batkiemsoat",
+    MANAGER_ONLY = {"/diemdanh", "/dd", "/huy", "/xoatv", "/themtv", "/lichnhac", "/xoalich", "/luu", "/xoaluu", "/bocthamks", "/batkiemsoat",
                     "/tatkiemsoat", "/giokiemsoat", "/themql", "/xoaql"}
     if (cmd in MANAGER_ONLY or (cmd == "/kiemsoat" and args)) and not is_manager(group_id, user_id):
         return reply(token, "⛔ Chỉ quản lý mới dùng được lệnh này.")
@@ -1015,6 +1092,42 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
             c.execute("UPDATE groups SET ks_enabled=? WHERE group_id=?", (on, group_id))
         return reply(token, "✅ Đã bật: mỗi ngày bot tự bốc ngẫu nhiên nếu quản lý chưa chỉ định." if on
                      else "⏸ Đã tắt bốc thăm người kiểm soát.")
+
+    if cmd == "/luu":
+        # "/luu Từ khóa Nội dung" hoặc "/luu Từ khóa" (xuống dòng) "Nội dung"; không nội dung -> chờ ảnh
+        first, _, rest = args.partition("\n")
+        if not first.strip():
+            return reply(token, "Cú pháp:\n/luu Từ khóa\nNội dung (xuống dòng)\n\n"
+                                "Lưu ảnh: gõ /luu Từ khóa rồi gửi ảnh ngay sau đó.\nVí dụ:\n/luu Quy trình\nBước 1: ...")
+        if rest.strip():                       # nhiều dòng: dòng đầu là từ khóa
+            label, content = first.strip(), rest.strip()
+        elif " " in first.strip():             # 1 dòng: từ đầu là từ khóa
+            label, content = first.strip().split(" ", 1)
+        else:
+            label, content = first.strip(), ""
+        if content:
+            save_note(group_id, label, text=content)
+            return reply(token, f"✅ Đã lưu \"{label}\". Gõ /xem {label} để xem.\n"
+                                f"(Muốn kèm ảnh: gõ /luu {label} rồi gửi ảnh)")
+        _pending_img[(group_id, user_id)] = (note_key(label), label, now() + timedelta(minutes=3))
+        return reply(token, f"📷 Gửi ảnh cho \"{label}\" trong 3 phút tới.\n"
+                            f"(Muốn lưu chữ: /luu {label} rồi xuống dòng ghi nội dung)")
+
+    if cmd == "/xem":
+        if not args:
+            return reply(token, notes_list(group_id))
+        msgs = note_messages(group_id, args)
+        if not msgs:
+            return reply(token, f"Không thấy \"{args}\".\n\n" + notes_list(group_id))
+        return _send_reply_with_notices(token, msgs)
+
+    if cmd in ("/sotay", "/ds"):
+        return reply(token, notes_list(group_id))
+
+    if cmd == "/xoaluu":
+        with _db_lock, db() as c:
+            n_del = c.execute("DELETE FROM notes WHERE group_id=? AND key=?", (group_id, note_key(args))).rowcount
+        return reply(token, f"🗑 Đã xóa \"{args}\"." if n_del else "Không thấy từ khóa đó. Xem: /sotay")
 
     if cmd == "/lichnhac":
         mt = re.match(r"^(\d{1,2})\s*[:hg]\s*(\d{2})?\s+(.+)$", args, flags=re.S)
@@ -1198,7 +1311,7 @@ def _handle_event(ev):
             if create_session(group_id, user_id, title, dl, tagged):
                 return _send_reply_with_notices(token, [mention_msg(
                     f"📌 Đã giao {{TAGS}}: \"{title}\"\n⏰ Hạn chót: {fmt_time(dl)}\n"
-                    f"Bot sẽ nhắc mỗi tiếng đến khi xong. Xong thì gửi ảnh hoặc nhắn \"xong\".", tagged)])
+                    f"Bot sẽ nhắc trước hạn 30 phút. Xong thì gửi ảnh hoặc nhắn \"xong\".", tagged)])
             return
         if dl:
             if create_session(group_id, user_id, title, dl):
@@ -1218,6 +1331,19 @@ def _handle_event(ev):
                     return _send_reply_with_notices(token, [group_message(group_id, data, g) for g in gs])
         return try_checkin(group_id, user_id, name, text, token)
     if msg.get("type") == "image":
+        pend = _pending_img.get((group_id, user_id))
+        if pend and now() <= pend[2]:
+            _pending_img.pop((group_id, user_id), None)
+            try:
+                os.makedirs(IMG_DIR, exist_ok=True)
+                fname = f"{abs(hash(group_id)) % 10**8}_{pend[0]}_{int(time.time())}.jpg"
+                with open(os.path.join(IMG_DIR, fname), "wb") as f:
+                    f.write(download_content(msg["id"]))
+                save_note(group_id, pend[1], image=fname)
+                return reply(token, f"✅ Đã lưu ảnh cho \"{pend[1]}\". Gõ /xem {pend[1]} để xem.")
+            except Exception as e:
+                print("save image error:", e)
+                return reply(token, "Không lưu được ảnh, thử lại nhé.")
         return try_checkin(group_id, user_id, name, "", token, is_image=True)
     if msg.get("type") == "file" and msg.get("fileName", "").lower().endswith((".xlsx", ".xlsm")):
         if not is_manager(group_id, user_id):
