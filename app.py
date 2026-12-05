@@ -30,15 +30,15 @@ import requests
 from flask import Flask, abort, request
 
 # ----------------------------------------------------------------- cấu hình
-LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
-LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "").strip()
+LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 AI_MODEL = os.environ.get("AI_MODEL", "claude-haiku-5-5")
 VISION_MODEL = os.environ.get("VISION_MODEL", "claude-sonnet-5-5")   # đọc bảng số liệu trong ảnh (trả phí)
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")                 # Google Gemini – có gói miễn phí
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()                 # Google Gemini – có gói miễn phí
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Ho_Chi_Minh"))
-DB_PATH = os.environ.get("DB_PATH", "data/diemdanh.db")
+DB_PATH = os.environ.get("DB_PATH", "data/diemdanh.db").strip() or "data/diemdanh.db"  # bỏ khoảng trắng thừa
 
 LINE_API = "https://api.line.me/v2/bot"
 
