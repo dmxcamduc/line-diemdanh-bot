@@ -87,7 +87,7 @@ def init_db():
             """
         )
         for tbl, col in (("sessions", "assignees TEXT"), ("sessions", "last_remind TEXT"),
-                         ("groups", "img_off INTEGER DEFAULT 0")):
+                         ("groups", "img_off INTEGER DEFAULT 0"), ("groups", "push_final INTEGER DEFAULT 0")):
             try:
                 c.execute(f"ALTER TABLE {tbl} ADD COLUMN {col}")
             except sqlite3.OperationalError:
@@ -164,6 +164,8 @@ def push(to, text):
 DEFAULT_SCHEDULES = [
     ("282 Truong Chinh", "22:45", "Hết giờ làm việc chúc team ngủ ngon mai cố gắng đạt mục tiêu nhé"),
 ]
+# Nhóm tự bật "báo đúng giờ hạn chót" (tag người chưa điểm danh) – chỉ những nhóm này
+PUSH_FINAL_GROUPS = ["1616 DMCL"]
 _checked_groups = set()
 
 
@@ -188,6 +190,9 @@ def ensure_default_schedules():
         if not name:
             continue                      # chưa lấy được tên, thử lại lần sau
         _checked_groups.add(gid)
+        if any(strip_accents(k) in name for k in PUSH_FINAL_GROUPS):
+            with _db_lock, db() as c:
+                c.execute("UPDATE groups SET push_final=1 WHERE group_id=?", (gid,))
         for key, hm, text in DEFAULT_SCHEDULES:
             if strip_accents(key) not in name:
                 continue
@@ -200,6 +205,18 @@ def ensure_default_schedules():
                 c.execute("INSERT INTO schedules (group_id,hm,text,last_date) VALUES (?,?,?,?)",
                           (gid, hm, text, last))
                 print("default schedule added for", gid)
+
+
+def run_final_pushes():
+    """Nhóm bật /baodunggio: đúng giờ hạn chót bot tự gửi (tag người chưa điểm danh).
+    Gửi lỗi (hết hạn mức) -> để nguyên, bot sẽ gửi kèm tin nhắn kế tiếp."""
+    with _db_lock, db() as c:
+        due = c.execute("SELECT s.* FROM sessions s JOIN groups g ON g.group_id=s.group_id "
+                        "WHERE g.push_final=1 AND s.announced=0 AND s.deadline<=?", (iso(now()),)).fetchall()
+    for s in due:
+        if push_msgs(s["group_id"], [final_message(s)]):
+            with _db_lock, db() as c:
+                c.execute("UPDATE sessions SET announced=1 WHERE id=?", (s["id"],))
 
 
 def run_schedules():
@@ -336,6 +353,9 @@ def auto_deadline(text):
 
 
 def clean_title(text):
+    text = re.sub(r"https?://\S+", "", text)                 # bỏ link
+    lines = [l for l in text.splitlines() if DEADLINE_RE.search(strip_accents(l))]
+    text = lines[0] if lines else text                      # lấy dòng có giờ hạn chót
     title = re.sub(r"@\S+", "", text)          # bỏ phần tag tên
     title = re.sub(r"\s+", " ", title).strip()
     return (title[:60] + "…") if len(title) > 60 else (title or "Điểm danh")
@@ -416,7 +436,7 @@ def due_notices(group_id):
         if n >= dl:                                     # hết hạn -> báo kết quả
             with _db_lock, db() as c:
                 c.execute("UPDATE sessions SET announced=1 WHERE id=?", (s["id"],))
-            out.append({"type": "text", "text": status_text(s, final=True)[:4900]})
+            out.append(final_message(s))
             continue
         assignees = [u for u in (s["assignees"] or "").split(",") if u]
         if not assignees:
@@ -547,6 +567,54 @@ def status_text(session, final=False):
     if final and ks:
         lines.append(f"👮 {ks} (kiểm soát hôm nay) nhắc các bạn còn thiếu giúp nhé.")
     return "\n".join(lines)
+
+
+def missing_ids(session):
+    """userId của những người chưa điểm danh (theo đúng quy tắc của session_status)."""
+    gid = session["group_id"]
+    with _db_lock, db() as c:
+        done = {r["user_id"] for r in c.execute("SELECT user_id FROM checkins WHERE session_id=?", (session["id"],))}
+        members = [r["user_id"] for r in c.execute(
+            "SELECT user_id FROM members WHERE group_id=? AND active=1 AND first_seen<=? ORDER BY name",
+            (gid, session["deadline"]))]
+    assignees = [u for u in (session["assignees"] or "").split(",") if u]
+    if assignees:
+        return [u for u in assignees if u not in done]
+    mg = managers(gid)
+    return [u for u in members if u not in done and u != session["created_by"] and u not in mg]
+
+
+def final_message(session):
+    """Báo hết giờ: TAG thật những bạn chưa điểm danh."""
+    on_time, late, _ = session_status(session)
+    miss = missing_ids(session)
+    dl = parse_iso(session["deadline"])
+    lines = [f"⏰ HẾT GIỜ ĐIỂM DANH: {session['title']}", f"Hạn: {fmt_time(dl)}", "",
+             f"✅ Đã điểm danh: {len(on_time)}" + (f" · ⚠️ trễ: {len(late)}" if late else "")]
+    if miss:
+        lines.append(f"\n❌ Chưa điểm danh ({len(miss)}):")
+        lines += ["  • {L%d}" % i for i in range(len(miss))]
+        lines.append("\nCác bạn bổ sung ngay nhé! (gửi sau giờ hạn bot ghi là TRỄ)")
+    else:
+        lines.append("\n🎉 Tất cả đã điểm danh đủ. Tuyệt vời!")
+    ks = today_controller(session["group_id"])
+    if ks and miss:
+        lines.append(f"👮 {ks} (kiểm soát hôm nay) nhắc các bạn còn thiếu giúp nhé.")
+    text = "\n".join(lines)
+    return mention_msg(text, miss) if miss else {"type": "text", "text": text}
+
+
+def push_msgs(to, messages):
+    try:
+        r = requests.post(f"{LINE_API}/message/push", headers=line_headers(), timeout=10,
+                          json={"to": to, "messages": messages[:5]})
+        if getattr(r, "status_code", 200) >= 300:
+            print("push failed:", r.status_code, getattr(r, "text", "")[:200])
+            return False
+        return True
+    except requests.RequestException as e:
+        print("push error:", e)
+        return False
 
 
 def report_text(group_id, period):
@@ -1095,6 +1163,8 @@ Hoặc nhắn bình thường, bot tự hiểu:
 
 Mọi người trả lời: có / xong / ok / đã nộp ... (hoặc gửi ảnh)
 /huy – hủy đợt điểm danh vừa tạo nhầm
+Điểm danh bằng danh sách: mọi người điền "1. Thảo / 2. Uy…" – bot tự đọc tên
+/baodunggio – đúng giờ hạn chót bot tự tag người chưa điểm danh · /baoke – gửi kèm miễn phí
 
 Thi đua nhóm hàng:
 Quản lý gửi file Excel thi đua vào nhóm → bot báo: doanh thu yếu + số nhóm hàng yếu /20 của từng bạn
@@ -1144,7 +1214,7 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
     cmd = strip_accents(cmd)
     args = args.strip()
 
-    MANAGER_ONLY = {"/tatdocanh", "/batdocanh", "/diemdanh", "/dd", "/huy", "/xoatv", "/themtv", "/lichnhac", "/xoalich", "/luu", "/xoaluu", "/bocthamks", "/batkiemsoat",
+    MANAGER_ONLY = {"/baodunggio", "/baoke", "/tatdocanh", "/batdocanh", "/diemdanh", "/dd", "/huy", "/xoatv", "/themtv", "/lichnhac", "/xoalich", "/luu", "/xoaluu", "/bocthamks", "/batkiemsoat",
                     "/tatkiemsoat", "/giokiemsoat", "/themql", "/xoaql"}
     if (cmd in MANAGER_ONLY or (cmd == "/kiemsoat" and args)) and not is_manager(group_id, user_id):
         return reply(token, "⛔ Chỉ quản lý mới dùng được lệnh này.")
@@ -1185,6 +1255,15 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
         total = len([m for m in active_members(group_id) if m["user_id"] not in managers(group_id)])
         return reply(token, f"✅ Đã thêm {len(added)} người:\n" + "\n".join(f"• {n}" for n in added) +
                             f"\n\nĐang theo dõi {total} người (không tính quản lý).")
+
+    if cmd in ("/baodunggio", "/baoke"):
+        on = 1 if cmd == "/baodunggio" else 0
+        ensure_group(group_id)
+        with _db_lock, db() as c:
+            c.execute("UPDATE groups SET push_final=? WHERE group_id=?", (on, group_id))
+        return reply(token, "⏰ Đã bật: ĐÚNG GIỜ hạn chót bot tự tag người chưa điểm danh "
+                            "(tốn hạn mức tin LINE, hết hạn mức thì gửi kèm tin nhắn kế tiếp)." if on else
+                     "✅ Đã chuyển về gửi kèm miễn phí: bot báo khi có tin nhắn đầu tiên sau hạn chót.")
 
     if cmd in ("/tatdocanh", "/batdocanh"):
         off = 1 if cmd == "/tatdocanh" else 0
@@ -1381,6 +1460,26 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
         return reply(token, HELP)
 
 
+def list_checkin(group_id, names):
+    """Ghi nhận điểm danh cho các tên trong danh sách đánh số. None nếu không có đợt điểm danh."""
+    with _db_lock, db() as c:
+        s = c.execute("SELECT * FROM sessions WHERE group_id=? AND IFNULL(assignees,'')='' "
+                      "ORDER BY id DESC LIMIT 1", (group_id,)).fetchone()
+    if not s or now() > parse_iso(s["deadline"]) + timedelta(hours=24):
+        return None
+    marked = []
+    for raw in names:
+        nm = re.sub(r"[^\w\s]", " ", raw).split()
+        if not nm:
+            continue
+        uid = staff_uid(group_id, " ".join(nm), {}) or staff_uid(group_id, nm[-1], {})
+        if uid:
+            t, before = do_checkin(s, uid, "[danh sách]")
+            if t:
+                marked.append(uid)
+    return marked
+
+
 def try_checkin(group_id, user_id, name, text, token, is_image=False):
     s = None
     with _db_lock, db() as c:
@@ -1484,11 +1583,17 @@ def _handle_event(ev):
             return
         if dl:
             if create_session(group_id, user_id, title, dl):
-                n = len(active_members(group_id))
+                mg = managers(group_id)
+                n = len([m for m in active_members(group_id) if m["user_id"] not in mg and m["user_id"] != user_id])
                 return reply(token, f"📢 Bot đã tự tạo điểm danh:\n{title}\n⏰ Hạn chót: {fmt_time(dl)}\n\n"
-                                    f"Gửi ảnh hoặc nhắn \"xong\" để điểm danh. Đang theo dõi {n} người.\n"
+                                    f"Điểm danh: điền tên vào danh sách, gửi ảnh hoặc nhắn \"xong\". Đang theo dõi {n} người.\n"
                                     f"(Nhầm thì gõ /huy để hủy)")
             return
+        # Danh sách điểm danh kiểu "1. Thảo\n2. Uy\n3. Hiệp" -> ghi nhận từng tên
+        listed = re.findall(r"(?m)^\s*\d{1,2}\s*[.)\-:]?\s*([^\W\d_][^\n]{0,30}?)\s*$", text)
+        if len(listed) >= 1 and not text.startswith("/"):
+            if list_checkin(group_id, listed):
+                return
         # Gõ đúng tên nhóm hàng (vd "ĐIỆN TỬ", "smf tab android") -> đọc riêng nhóm đó
         if len(text) <= 40:
             data = load_report(group_id)
@@ -1557,6 +1662,7 @@ def deadline_watcher():
         try:
             ensure_default_schedules()
             run_schedules()        # tin nhắn hằng ngày luôn gửi đúng giờ
+            run_final_pushes()     # báo hết hạn đúng giờ (nhóm đã bật /baodunggio)
         except Exception as e:
             print("Schedule error:", e)
         if not PUSH_MODE:          # chế độ miễn phí: các thông báo khác gửi kèm ("nhắc ké")
