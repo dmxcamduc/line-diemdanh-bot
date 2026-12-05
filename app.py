@@ -86,9 +86,10 @@ def init_db():
                 PRIMARY KEY (session_id, user_id));
             """
         )
-        for col in ("assignees TEXT", "last_remind TEXT"):
+        for tbl, col in (("sessions", "assignees TEXT"), ("sessions", "last_remind TEXT"),
+                         ("groups", "img_off INTEGER DEFAULT 0")):
             try:
-                c.execute(f"ALTER TABLE sessions ADD COLUMN {col}")
+                c.execute(f"ALTER TABLE {tbl} ADD COLUMN {col}")
             except sqlite3.OperationalError:
                 pass   # đã có cột
 
@@ -947,8 +948,13 @@ def serve_image(name):
 
 # ----------------------------------------------------------------- AI đọc ảnh bảng số liệu
 VISION_PROMPT = """Ảnh là bảng số liệu bán hàng của siêu thị. Đọc CHÍNH XÁC từng con số, không đoán số bị mờ.
+Trước hết xác định loại bảng theo DÒNG TIÊU ĐỀ CỘT:
+- "chuong_trinh": có cột Chương trình (nhóm hàng), Target, Thực hiện, Còn thiếu, % hoàn thành, % dự kiến, Đánh giá (ĐẠT / CẬN ĐÍCH / CHƯA ĐẠT).
+- "nhan_vien": có cột Nhân viên, Hệ số, Target ngày, Lũy kế, Còn lại, % HT, Dự kiến cuối ngày, ĐẠT HAY KHÔNG.
+- "khac": mọi ảnh khác (ảnh chụp người, sản phẩm, tin nhắn, dashboard thẻ số, bảng có cột khác...). Không chắc chắn thì chọn "khac".
 Trả về DUY NHẤT một JSON:
-{"programs": [ {"name": "...", "target": số, "done": số, "missing": số, "pct": số, "forecast": số, "status": "ĐẠT|CẬN ĐÍCH|CHƯA ĐẠT"} ],
+{"table": "chuong_trinh|nhan_vien|khac",
+ "programs": [ {"name": "...", "target": số, "done": số, "missing": số, "pct": số, "forecast": số, "status": "ĐẠT|CẬN ĐÍCH|CHƯA ĐẠT"} ],
  "staff": [ {"name": "họ tên đầy đủ", "coef": số, "target": số, "lk": số, "remain": số, "pct": số, "forecast": số, "status": "ĐẠT|KHÔNG ĐẠT|OFF|OFF (có DT)"} ],
  "comment": "nhận xét ngắn 2-3 câu tiếng Việt về tình hình, nhấn vào nhóm thiếu nhiều nhất"}
 - "programs": bảng theo Chương trình / nhóm hàng (cột Target ngày, Thực hiện hôm nay, Còn thiếu, % hoàn thành, % dự kiến cả ngày, Đánh giá). pct và forecast là số phần trăm (vd 92).
@@ -1059,6 +1065,13 @@ def analyze_image_async(group_id, msg_id, token):
     def work():
         try:
             data = ai_read_table(download_content(msg_id))
+            kind = strip_accents(str(data.get("table", "khac")))
+            if kind not in ("chuong trinh", "chuong_trinh", "nhan vien", "nhan_vien"):
+                return                                # không đúng 2 mẫu bảng -> im lặng
+            if "chuong" in kind:
+                data["staff"] = []
+            else:
+                data["programs"] = []
             msgs = table_messages(group_id, data)
             if msgs:                                  # ảnh khác (không phải 2 bảng) -> im lặng, không spam
                 _send_reply(token, msgs[:5])
@@ -1104,6 +1117,7 @@ Chỉ quản lý được giao việc, giao người kiểm soát, /huy, /xoatv 
 
 Ảnh số liệu ngày (cần GEMINI_API_KEY – miễn phí):
 Quản lý gửi ảnh bảng Chương trình / bảng Nhân viên → bot đọc, tag bạn DT chưa đạt (trừ OFF), nhận xét nhóm hàng chưa đạt
+Ảnh khác bot im lặng · /tatdocanh · /batdocanh
 
 Sổ tay (lưu dữ liệu, gõ lệnh lấy ra):
 /luu Từ khóa (xuống dòng) Nội dung – lưu chữ (quản lý)
@@ -1130,7 +1144,7 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
     cmd = strip_accents(cmd)
     args = args.strip()
 
-    MANAGER_ONLY = {"/diemdanh", "/dd", "/huy", "/xoatv", "/themtv", "/lichnhac", "/xoalich", "/luu", "/xoaluu", "/bocthamks", "/batkiemsoat",
+    MANAGER_ONLY = {"/tatdocanh", "/batdocanh", "/diemdanh", "/dd", "/huy", "/xoatv", "/themtv", "/lichnhac", "/xoalich", "/luu", "/xoaluu", "/bocthamks", "/batkiemsoat",
                     "/tatkiemsoat", "/giokiemsoat", "/themql", "/xoaql"}
     if (cmd in MANAGER_ONLY or (cmd == "/kiemsoat" and args)) and not is_manager(group_id, user_id):
         return reply(token, "⛔ Chỉ quản lý mới dùng được lệnh này.")
@@ -1172,6 +1186,14 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
         return reply(token, f"✅ Đã thêm {len(added)} người:\n" + "\n".join(f"• {n}" for n in added) +
                             f"\n\nĐang theo dõi {total} người (không tính quản lý).")
 
+    if cmd in ("/tatdocanh", "/batdocanh"):
+        off = 1 if cmd == "/tatdocanh" else 0
+        ensure_group(group_id)
+        with _db_lock, db() as c:
+            c.execute("UPDATE groups SET img_off=? WHERE group_id=?", (off, group_id))
+        return reply(token, "⏸ Đã TẮT đọc ảnh số liệu trong nhóm này." if off else
+                     "✅ Đã BẬT đọc ảnh: quản lý gửi bảng Chương trình / bảng Nhân viên là bot đọc.")
+
     if cmd in ("/trangthai", "/kiemtra"):
         d = os.path.dirname(os.path.abspath(DB_PATH))
         with _db_lock, db() as c:
@@ -1184,7 +1206,8 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
                             f"Ổ lưu dữ liệu: {'✅ có' if os.path.ismount(d) else '❌ KHÔNG – dữ liệu sẽ mất khi cập nhật'} ({d})\n"
                             f"Dữ liệu cũ nhất từ: {first[:16] if first else '-'}\n"
                             f"Thành viên: {n_mem} · Quản lý: {n_mgr} · Lịch nhắc: {n_sch}\n"
-                            f"Đọc ảnh (Gemini): {'✅' if GEMINI_API_KEY else '❌'}")
+                            f"Đọc ảnh (Gemini): {'✅' if GEMINI_API_KEY else '❌'}"
+                            f"{' (đang tắt ở nhóm này)' if ensure_group(group_id)['img_off'] else ''}")
 
     if cmd == "/dsql":
         ms = managers(group_id)
@@ -1490,11 +1513,11 @@ def _handle_event(ev):
             except Exception as e:
                 print("save image error:", e)
                 return reply(token, "Không lưu được ảnh, thử lại nhé.")
-        if (GEMINI_API_KEY or ANTHROPIC_API_KEY) and managers(group_id) and is_manager(group_id, user_id):
+        if (GEMINI_API_KEY or ANTHROPIC_API_KEY) and managers(group_id) and is_manager(group_id, user_id) \
+                and not ensure_group(group_id)["img_off"]:
             _ctx.used = True                       # trả lời sau khi AI đọc xong
             return analyze_image_async(group_id, msg["id"], token)
-        if (GEMINI_API_KEY or ANTHROPIC_API_KEY) and not managers(group_id) and not latest_session(group_id):
-            return reply(token, "📷 Muốn bot đọc ảnh số liệu: quản lý gõ /quanly trước, rồi gửi lại ảnh.")
+
         return try_checkin(group_id, user_id, name, "", token, is_image=True)
     if msg.get("type") == "file" and msg.get("fileName", "").lower().endswith((".xlsx", ".xlsm")):
         if not is_manager(group_id, user_id):
