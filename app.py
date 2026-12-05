@@ -1060,8 +1060,8 @@ def analyze_image_async(group_id, msg_id, token):
         try:
             data = ai_read_table(download_content(msg_id))
             msgs = table_messages(group_id, data)
-            _send_reply(token, msgs[:5] if msgs else [{"type": "text", "text":
-                        "🤔 Ảnh này không giống bảng số liệu (bảng Nhân viên hoặc bảng Chương trình) nên bot bỏ qua."}])
+            if msgs:                                  # ảnh khác (không phải 2 bảng) -> im lặng, không spam
+                _send_reply(token, msgs[:5])
         except Exception as e:
             print("vision error:", e)
             err = str(e)
@@ -1171,6 +1171,20 @@ def handle_command(group_id, user_id, text, token, mentionees=()):
         total = len([m for m in active_members(group_id) if m["user_id"] not in managers(group_id)])
         return reply(token, f"✅ Đã thêm {len(added)} người:\n" + "\n".join(f"• {n}" for n in added) +
                             f"\n\nĐang theo dõi {total} người (không tính quản lý).")
+
+    if cmd in ("/trangthai", "/kiemtra"):
+        d = os.path.dirname(os.path.abspath(DB_PATH))
+        with _db_lock, db() as c:
+            cnt = lambda q: c.execute(q, (group_id,)).fetchone()[0]
+            n_mem = cnt("SELECT COUNT(*) FROM members WHERE group_id=? AND active=1")
+            n_mgr = cnt("SELECT COUNT(*) FROM managers WHERE group_id=?")
+            n_sch = cnt("SELECT COUNT(*) FROM schedules WHERE group_id=?")
+            first = c.execute("SELECT MIN(first_seen) FROM members").fetchone()[0]
+        return reply(token, "🔧 TRẠNG THÁI BOT\n"
+                            f"Ổ lưu dữ liệu: {'✅ có' if os.path.ismount(d) else '❌ KHÔNG – dữ liệu sẽ mất khi cập nhật'} ({d})\n"
+                            f"Dữ liệu cũ nhất từ: {first[:16] if first else '-'}\n"
+                            f"Thành viên: {n_mem} · Quản lý: {n_mgr} · Lịch nhắc: {n_sch}\n"
+                            f"Đọc ảnh (Gemini): {'✅' if GEMINI_API_KEY else '❌'}")
 
     if cmd == "/dsql":
         ms = managers(group_id)
