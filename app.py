@@ -1126,7 +1126,7 @@ def fmt_num(x):
 
 
 def table_messages(group_id, data):
-    """Từ dữ liệu AI đọc được -> tin nhắn: DT chưa đạt (tag, trừ OFF) + nhóm hàng chưa đạt."""
+    """Từ dữ liệu AI đọc được -> tin nhắn: DT chưa đạt (ghi tên, trừ OFF) + nhóm hàng chưa đạt."""
     msgs, ids = [], (load_report(group_id) or {}).get("ids", {})
     staff = data.get("staff") or []
     if staff:
@@ -1138,11 +1138,7 @@ def table_messages(group_id, data):
         if fail:
             lines.append("\n🔴 Chưa đạt:")
             for x in fail:
-                short = str(x.get("name", "")).split()[-1] if x.get("name") else "?"
-                uid = staff_uid(group_id, short, ids)
-                who = "{L%d}" % len(tags) if uid else x.get("name")
-                if uid:
-                    tags.append(uid)
+                who = str(x.get("name") or "?").strip()          # chỉ ghi tên, không tag
                 lines.append(f"• {who}: còn {fmt_num(x.get('remain'))}tr ({fmt_num(x.get('pct'))}% · "
                              f"dự kiến {fmt_num(x.get('forecast'))}/{fmt_num(x.get('target'))}tr)")
             lines.append("Cố lên các bạn ơi 💪")
