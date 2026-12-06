@@ -422,6 +422,13 @@ def resolve_mentions(group_id, text, mentionees):
     return ids
 
 
+def final_tag_on(group_id):
+    """Chỉ nhóm LLV (1616 DMCL) mới tự tạo điểm danh cả nhóm và tag người chưa điểm danh khi hết giờ."""
+    with _db_lock, db() as c:
+        r = c.execute("SELECT push_final FROM groups WHERE group_id=?", (group_id,)).fetchone()
+    return bool(r and r["push_final"])
+
+
 def due_notices(group_id):
     """Các thông báo đến hạn, gửi kèm vào câu trả lời tiếp theo (miễn phí)."""
     out, n = [], now()
@@ -433,10 +440,11 @@ def due_notices(group_id):
         sess = c.execute("SELECT * FROM sessions WHERE group_id=? AND announced=0", (group_id,)).fetchall()
     for s in sess:
         dl = parse_iso(s["deadline"])
-        if n >= dl:                                     # hết hạn -> báo kết quả
+        if n >= dl:                                     # hết hạn -> báo kết quả (chỉ nhóm LLV)
             with _db_lock, db() as c:
                 c.execute("UPDATE sessions SET announced=1 WHERE id=?", (s["id"],))
-            out.append(final_message(s))
+            if final_tag_on(group_id):
+                out.append(final_message(s))
             continue
         assignees = [u for u in (s["assignees"] or "").split(",") if u]
         if not assignees:
@@ -1625,7 +1633,7 @@ def _handle_event(ev):
                     f"📌 Đã giao {{TAGS}}: \"{title}\"\n⏰ Hạn chót: {fmt_time(dl)}\n"
                     f"Bot sẽ nhắc trước hạn 30 phút. Xong thì gửi ảnh hoặc nhắn \"xong\".", tagged)])
             return
-        if dl:
+        if dl and final_tag_on(group_id):                   # điểm danh cả nhóm: chỉ nhóm LLV
             if create_session(group_id, user_id, title, dl):
                 mg = managers(group_id)
                 n = len([m for m in active_members(group_id) if m["user_id"] not in mg and m["user_id"] != user_id])
