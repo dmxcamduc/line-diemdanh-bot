@@ -753,11 +753,16 @@ def parse_thidua(xlsx_bytes):
         return None
     ws = wb[sheet]
     rows = list(ws.iter_rows(values_only=True))
-    date = None
+    date, d = None, None
     if len(rows) > 1 and isinstance(rows[1][1], (int, float)):
-        date = (datetime(1899, 12, 30) + timedelta(days=rows[1][1])).strftime("%d/%m/%Y")
+        d = datetime(1899, 12, 30) + timedelta(days=rows[1][1])
     elif len(rows) > 1 and isinstance(rows[1][1], datetime):
-        date = rows[1][1].strftime("%d/%m/%Y")
+        d = rows[1][1]
+    if d:
+        date = d.strftime("%d/%m/%Y")
+    d = d or now().replace(tzinfo=None)
+    import calendar
+    days_left = max(calendar.monthrange(d.year, d.month)[1] - d.day, 1)   # số ngày còn lại trong tháng
     groups, cur = [], None
     for r in rows:
         a = r[0]
@@ -774,7 +779,8 @@ def parse_thidua(xlsx_bytes):
         cur["staff"] += 1
         rank = str(r[6] or "").strip().upper()
         if rank == "YẾU" and not cur["no_target"]:
-            cur["weak"].append([r[1].strip(), float(r[5] or 0), float(r[7] or 0)])
+            cur["weak"].append([r[1].strip(), float(r[5] or 0), float(r[7] or 0),
+                                float(r[2] or 0), float(r[3] or 0), float(r[4] or 0)])   # + làm được, target, nợ lại
     # sheet Doanh thu: mã NV ("Hiền - 193946"), xếp loại doanh thu, % dự kiến
     ids, dt, cols = {}, {}, {}
     if "Doanh thu" in wb.sheetnames:
@@ -787,10 +793,12 @@ def parse_thidua(xlsx_bytes):
                 ids[m.group(1)] = m.group(2)
                 ci_dk = next((i for k, i in cols.items() if k.startswith("dk ht")), None)
                 ci_xl = next((i for k, i in cols.items() if k.startswith("xep loai")), None)
+                ci_cl = next((i for k, i in cols.items() if k.startswith("con lai")), None)
                 dt[m.group(1)] = {"dk": float(r[ci_dk] or 0) if ci_dk is not None else 0,
-                                  "xl": str(r[ci_xl] or "").strip() if ci_xl is not None else ""}
+                                  "xl": str(r[ci_xl] or "").strip() if ci_xl is not None else "",
+                                  "no": float(r[ci_cl] or 0) if ci_cl is not None else 0}
     return {"date": date, "groups": [g for g in groups if not g["no_target"]], "ids": ids,
-            "dt": dt, "total_groups": len(groups)}
+            "dt": dt, "total_groups": len(groups), "days_left": days_left}
 
 
 def staff_uid(group_id, short, ids):
@@ -805,6 +813,12 @@ def staff_uid(group_id, short, ids):
     hit = [m for m in members if key in re.split(r"[\s_\-0-9]+", strip_accents(m["name"]))
            and m["user_id"] not in managers(group_id)]
     return hit[0]["user_id"] if len(hit) == 1 else None
+
+
+def debt_txt(no, dk, days, unit=""):
+    """Nợ lại / Dự kiến HT / Mỗi ngày (theo số ngày còn lại)."""
+    per_day = no / days if days else no
+    return f"nợ {fmt_num(round(no, 2))}{unit} · DK {pct(dk)} · mỗi ngày {fmt_num(round(per_day, 2))}{unit}"
 
 
 def pct(x):
@@ -826,10 +840,15 @@ def basic_messages(group_id, data):
         dt_weak = "yeu" in strip_accents(d.get("xl", ""))
         rows.append((name, n_weak, dt_weak, d))
     rows.sort(key=lambda x: (-x[2], -x[1]))          # DT yếu trước, rồi nhiều nhóm yếu trước
-    lines = ["📊 THI ĐUA CƠ BẢN" + (f" (chốt {data['date']})" if data.get("date") else ""), ""]
+    lines = ["📊 THI ĐUA CƠ BẢN" + (f" (chốt {data['date']})" if data.get("date") else "") +
+             (f"\nCòn {data['days_left']} ngày · mỗi ngày = nợ lại ÷ ngày còn lại" if data.get("days_left") else ""), ""]
     tags = []
     for i, (name, n_weak, dt_weak, d) in enumerate(rows, 1):
-        dt_txt = (f"DT YẾU ({pct(d['dk'])})" if dt_weak else f"DT {d.get('xl', '').replace('CS ', '').title() or 'đạt'} ({pct(d.get('dk', 0))})") if d else "DT –"
+        days = data.get("days_left")
+        if d and dt_weak and "no" in d and days:
+            dt_txt = "DT YẾU – " + debt_txt(d["no"], d["dk"], days, "tr")
+        else:
+            dt_txt = (f"DT YẾU ({pct(d['dk'])})" if dt_weak else f"DT {d.get('xl', '').replace('CS ', '').title() or 'đạt'} ({pct(d.get('dk', 0))})") if d else "DT –"
         uid = staff_uid(group_id, name, data["ids"])
         who = "{L%d}" % len(tags) if uid else name
         if uid:
@@ -854,7 +873,9 @@ def weak_messages(group_id, data, who=None):
         for g in data["groups"]:
             for w in g["weak"]:
                 if w[0] == name:
-                    lines.append(f"• {g['name']}: HT {pct(w[1])} · dự kiến {pct(w[2])} (ledger {g['ledger']})")
+                    days = data.get("days_left")
+                    lines.append(f"• {g['name']}: " + (debt_txt(w[5], w[2], days) if len(w) >= 6 and days
+                                                        else f"HT {pct(w[1])} · dự kiến {pct(w[2])}"))
         lines.append(f"\nTổng: {len(lines) - 1}/{len(data['groups'])} nhóm hàng yếu.")
         uid = staff_uid(group_id, name, data["ids"])
         if uid:
@@ -867,7 +888,7 @@ def weak_messages(group_id, data, who=None):
             continue
         names = ", ".join(f"{w[0]} {pct(w[2])}" for w in sorted(g["weak"], key=lambda w: w[2]))
         uid = staff_uid(group_id, g["ledger"], data["ids"])
-        blocks.append((f"🔻 {g['no']}. {g['name']} – ledger {{TAGS}}\n   Yếu {len(g['weak'])}/{g['staff']}: {names}",
+        blocks.append((f"🔻 {g['no']}. {g['name']} – ledger {{TAGS}}\n   Yếu {len(g['weak'])} trong {g['staff']} bạn: {names}",
                        uid or g["ledger"]))
     # ghép thành các tin <= ~4500 ký tự, tối đa 4 tin
     msgs, buf, buf_tags = [], [head, "(% = dự kiến hoàn thành cuối tháng)"], []
@@ -921,9 +942,14 @@ def group_message(group_id, data, g):
     if not weak:
         lines.append("\n✅ Không bạn nào yếu nhóm này. Tuyệt vời!")
     else:
-        lines.append(f"\n🔻 Yếu {len(weak)}/{g['staff']} bạn (HT hiện tại · dự kiến cuối tháng):")
+        days = data.get("days_left")
+        lines.append(f"\n🔻 Yếu {len(weak)} trong {g['staff']} bạn" +
+                     (f" (còn {days} ngày):" if days else ":"))
         for w in weak:
-            lines.append(f"• {tag(w[0])}: {pct(w[1])} · {pct(w[2])}")
+            if len(w) >= 6 and days:
+                lines.append(f"• {tag(w[0])}: {debt_txt(w[5], w[2], days)}")
+            else:
+                lines.append(f"• {tag(w[0])}: HT {pct(w[1])} · DK {pct(w[2])}")
         lines.append("\nLedger đẩy giúp các bạn nhé 💪")
     text = "\n".join(lines)
     return mention_msg(text, tags) if tags else {"type": "text", "text": text}
@@ -1038,16 +1064,33 @@ def ai_read_table(img_bytes):
                     {"text": VISION_PROMPT}]}],
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0}}
         last_err = ""
-        for model in dict.fromkeys([GEMINI_MODEL, "gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]):
-            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                              params={"key": GEMINI_API_KEY}, json=body, timeout=90)
-            if getattr(r, "status_code", 200) == 404:          # tên mẫu không còn -> thử mẫu khác
-                last_err = f"model {model} not found"
-                continue
-            if getattr(r, "status_code", 200) >= 300:
-                raise RuntimeError(f"Gemini {r.status_code}: {getattr(r, 'text', '')[:150]}")
-            raw = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
-            return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+        models = list(dict.fromkeys([GEMINI_MODEL, "gemini-flash-latest", "gemini-2.5-flash",
+                                     "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-flash-lite-latest"]))
+        for attempt in range(3):                              # quá tải (503/429/500) -> đổi mẫu, chờ rồi thử lại
+            if attempt:
+                time.sleep(5 * attempt)
+            for model in models:
+                try:
+                    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                                      params={"key": GEMINI_API_KEY}, json=body, timeout=90)
+                except requests.RequestException as e:
+                    last_err = f"Gemini mạng lỗi: {e}"
+                    continue
+                code = getattr(r, "status_code", 200)
+                if code == 404:                               # tên mẫu không còn -> thử mẫu khác
+                    last_err = f"model {model} not found"
+                    continue
+                if code in (429, 500, 502, 503, 504):
+                    last_err = f"Gemini {code}"
+                    continue
+                if code >= 300:
+                    raise RuntimeError(f"Gemini {code}: {getattr(r, 'text', '')[:150]}")
+                try:
+                    raw = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
+                    return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+                except (KeyError, IndexError, ValueError) as e:
+                    last_err = f"Gemini trả kết quả lạ: {e}"
+                    continue
         raise RuntimeError(last_err)
     r = requests.post(
         "https://api.anthropic.com/v1/messages", timeout=90,
@@ -1147,7 +1190,8 @@ def analyze_image_async(group_id, msg_id, token):
             print("vision error:", e)
             err = str(e)
             hint = ("Mã Gemini sai hoặc chưa bật" if "400" in err or "403" in err or "API key" in err else
-                    "Gemini đang quá tải / hết lượt miễn phí hôm nay, thử lại sau" if "429" in err else err[:150])
+                    "Gemini (miễn phí) đang quá tải, đã thử lại nhiều lần không được – gửi lại ảnh sau vài phút nhé"
+                    if any(c in err for c in ("429", "500", "502", "503", "504")) else err[:150])
             _send_reply(token, [{"type": "text", "text": f"⚠️ Bot chưa đọc được ảnh: {hint}"}])
     threading.Thread(target=work, daemon=True).start()
 
