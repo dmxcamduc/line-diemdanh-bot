@@ -36,6 +36,7 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 AI_MODEL = os.environ.get("AI_MODEL", "claude-haiku-5-5")
 VISION_MODEL = os.environ.get("VISION_MODEL", "claude-sonnet-5-5")   # đọc bảng số liệu trong ảnh (trả phí)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()                 # Google Gemini – có gói miễn phí
+IMAGE_READ = False      # TẮT đọc ảnh bảng số liệu ở mọi nhóm (đổi thành True để bật lại)
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Ho_Chi_Minh"))
 DB_PATH = os.environ.get("DB_PATH", "data/diemdanh.db").strip() or "data/diemdanh.db"  # bỏ khoảng trắng thừa
@@ -1666,7 +1667,7 @@ def _handle_event(ev):
             except Exception as e:
                 print("save image error:", e)
                 return reply(token, "Không lưu được ảnh, thử lại nhé.")
-        if (GEMINI_API_KEY or ANTHROPIC_API_KEY) and managers(group_id) and is_manager(group_id, user_id) \
+        if IMAGE_READ and (GEMINI_API_KEY or ANTHROPIC_API_KEY) and managers(group_id) and is_manager(group_id, user_id) \
                 and not ensure_group(group_id)["img_off"]:
             _ctx.used = True                       # trả lời sau khi AI đọc xong
             return analyze_image_async(group_id, msg["id"], token)
